@@ -21,6 +21,14 @@ export function getWarehouseClient(): WarehouseClient {
   return activeClient;
 }
 
+export async function closeWarehouseClient(): Promise<void> {
+  if (activeClient) {
+    const client = activeClient;
+    activeClient = null;
+    await client.close?.();
+  }
+}
+
 export function setWarehouseClientForTests(client: WarehouseClient | null): void {
   activeClient = client;
 }

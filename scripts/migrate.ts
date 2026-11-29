@@ -1,37 +1,32 @@
 /**
- * Applies all `sql/<dialect>/*.sql` migrations in lexical order.
+ * Applies all numbered `sql/<dialect>/*.sql` migrations in lexical order and
+ * records applied filenames idempotently in `gtm.schema_migrations`.
  *
  * Usage:
  *   WAREHOUSE_DRIVER=postgres bun run migrate
  *   WAREHOUSE_DRIVER=redshift bun run migrate
  */
 
-import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getWarehouseClient, getWarehouseDialect } from "../src/warehouse";
+import { closeWarehouseClient, getWarehouseClient, getWarehouseDialect } from "../src/warehouse";
+import { runMigrations } from "../src/warehouse/migrations";
 
 const dialect = getWarehouseDialect();
 const migrationsDir = join(process.cwd(), "sql", dialect);
-const files = readdirSync(migrationsDir)
-  .filter((f) => f.endsWith(".sql"))
-  .sort();
-
 const client = getWarehouseClient();
 
-console.log(`Applying ${files.length} ${dialect} migration(s) from ${migrationsDir}...`);
+console.log(`Checking ${dialect} migrations in ${migrationsDir}...`);
 try {
-  for (const file of files) {
-    const sql = readFileSync(join(migrationsDir, file), "utf8");
-    const statements = sql
-      .split(/;\s*(?:\r?\n|$)/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0 && !s.startsWith("--"));
-
-    for (const statement of statements) {
-      await client.execute(statement, { name: `migrate-${dialect}-${file}` });
-    }
-    console.log(`  ✓ ${file} (${statements.length} statement(s))`);
+  const { applied, skipped } = await runMigrations(client, migrationsDir);
+  for (const file of skipped) {
+    console.log(`  · ${file} (already applied)`);
   }
+  for (const file of applied) {
+    console.log(`  ✓ ${file}`);
+  }
+  console.log(
+    `Migrations complete: ${applied.length} applied, ${skipped.length} already up to date.`
+  );
 } finally {
-  await client.close?.();
+  await closeWarehouseClient();
 }

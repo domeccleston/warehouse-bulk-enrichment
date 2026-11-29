@@ -6,25 +6,34 @@ import {
   scoreEngagement,
   scoreFit,
 } from "./scoring";
-import { buildScoreSnapshotUpsertSql } from "../ledger/scores";
+import {
+  buildScoreSnapshotsBatchUpsert,
+  buildScoreSnapshotUpsertSql,
+} from "../ledger/scores";
 
 describe("funding parser", () => {
-  test("parses human-readable funding suffixes into USD", () => {
+  test("parses human-readable funding suffixes, words, currencies, and approximations", () => {
     expect(parseFundingUsd("$120M")).toBe(120_000_000);
+    expect(parseFundingUsd("$120 million")).toBe(120_000_000);
+    expect(parseFundingUsd("€50M")).toBe(50_000_000);
+    expect(parseFundingUsd("~$100M+")).toBe(100_000_000);
+    expect(parseFundingUsd("USD 85,000,000")).toBe(85_000_000);
     expect(parseFundingUsd("$1.5B")).toBe(1_500_000_000);
+    expect(parseFundingUsd("$2T")).toBe(2_000_000_000_000);
     expect(parseFundingUsd("$450K")).toBe(450_000);
     expect(parseFundingUsd(null)).toBeNull();
   });
 });
 
 describe("two-dimensional account scoring", () => {
-  test("scores high-fit SaaS enterprise with strong senior usage as A+", () => {
+  test("scores high-fit SaaS enterprise (including >5,000 HC) with strong senior usage as A+", () => {
     const account = scoreAccountPriority(
       "stripe.com",
-      { category: "Software & SaaS", headcount: 3_000, fundingUsd: 600_000_000 },
+      { category: "Software & SaaS", headcount: 8_000, fundingUsd: 600_000_000 },
       { mau30d: 35, mauPreviousMonth: 10, seniorMau30d: 12, powerSeniorMau30d: 4 }
     );
 
+    expect(account.fit.breakdown.headcountPts).toBe(100);
     expect(account.fit.score).toBe(100);
     expect(account.fit.grade).toBe("A+");
     expect(account.engagement.score).toBeGreaterThanOrEqual(75);
@@ -93,7 +102,7 @@ describe("two-dimensional account scoring", () => {
     ).toBe(true);
   });
 
-  test("generates idempotent score snapshot SQL for Postgres and Redshift", () => {
+  test("generates idempotent score snapshot SQL with score_breakdown for Postgres and Redshift", () => {
     const score = scoreAccountPriority(
       "acme.io",
       { category: "Software & SaaS", headcount: 300, fundingUsd: 0 },
@@ -108,6 +117,15 @@ describe("two-dimensional account scoring", () => {
       "redshift"
     );
     expect(pg).toContain("ON CONFLICT (event_id) DO NOTHING");
-    expect(rs).toContain("MERGE INTO gtm.company_score_snapshots");
+    expect(pg).toContain("score_breakdown");
+    expect(rs).toContain("WHERE NOT EXISTS");
+    expect(rs).toContain("JSON_PARSE(");
+
+    const pgBatch = buildScoreSnapshotsBatchUpsert(
+      [{ snapshotId: "2026-11-29", score, scoredAt: "2026-11-29T06:00:00Z" }],
+      "postgres"
+    );
+    expect(pgBatch).toHaveLength(1);
+    expect(pgBatch[0]!.params).toHaveLength(12);
   });
 });

@@ -67,19 +67,39 @@ export function scoreToGrade(score: number): ScoreGrade {
 
 /**
  * Parses human-formatted funding strings returned by enrichment APIs
- * (e.g. "$120M", "$1.5B", "$450K", "85000000") into USD numbers.
+ * (e.g. "$120M", "$120 million", "€50M", "~$100M+", "$1.5B", "$2T", "$450K",
+ * "USD 85,000,000") into approximate numeric amounts.
  */
 export function parseFundingUsd(raw: string | number | null | undefined): number | null {
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
   if (!raw) return null;
-  const cleaned = raw.trim().replaceAll(",", "").replace(/^\$/, "");
-  const match = cleaned.match(/^(\d+(?:\.\d+)?)\s*([kmb])?$/i);
+
+  const cleaned = raw
+    .trim()
+    .replaceAll(",", "")
+    .replace(/^(?:approx\.?|about|around|over|nearly|more\s+than|~|>|>=)\s*/i, "")
+    .replace(/^(?:us\$|usd|eur|gbp|cad|aud|[$€£])\s*/i, "")
+    .replace(/\s*(?:usd|eur|gbp)$/i, "")
+    .replace(/\+$/, "")
+    .trim();
+
+  const match = cleaned.match(
+    /^(\d+(?:\.\d+)?)\s*(t|trillion|b|bn|billion|m|mm|million|k|thousand)?$/i
+  );
   if (!match) return null;
 
   const base = Number.parseFloat(match[1]!);
   const suffix = match[2]?.toLowerCase();
   const multiplier =
-    suffix === "b" ? 1_000_000_000 : suffix === "m" ? 1_000_000 : suffix === "k" ? 1_000 : 1;
+    suffix === "t" || suffix === "trillion"
+      ? 1_000_000_000_000
+      : suffix === "b" || suffix === "bn" || suffix === "billion"
+        ? 1_000_000_000
+        : suffix === "m" || suffix === "mm" || suffix === "million"
+          ? 1_000_000
+          : suffix === "k" || suffix === "thousand"
+            ? 1_000
+            : 1;
   return base * multiplier;
 }
 
@@ -101,13 +121,7 @@ export function scoreFit(inputs: FitInputs): FitResult {
       : 0;
 
   const headcountPts =
-    hc >= 2_000 && hc <= 5_000
-      ? 100
-      : hc >= 500
-        ? 67
-        : hc >= 200
-          ? 33
-          : 0;
+    SCORING_CONFIG.headcountBands.find((band) => hc >= band.minHeadcount)?.points ?? 0;
 
   const fundingPts =
     effectiveFunding >= 500_000_000

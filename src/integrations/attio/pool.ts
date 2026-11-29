@@ -1,12 +1,12 @@
 /**
- * Bounded-concurrency streaming writer pool.
+ * Bounded-concurrency writer pool for downstream CRM projection.
  *
- * Pipes completed enrichment events straight into `writeItem` while Parallel
- * Task Groups continue streaming, with targeted retries on 429/5xx errors so
- * a single bad record never aborts a 1,000-record batch.
+ * Isolates permanent per-record failures so one invalid record never aborts a
+ * 1,000-record batch. Defaults to `maxRetries = 1` because `attioFetch` already
+ * handles HTTP 429/5xx retries, avoiding duplicate retry amplification.
  */
 
-const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_MAX_RETRIES = 1;
 
 export class AsyncWriterPool<TEvent> {
   private queue: TEvent[] = [];

@@ -7,15 +7,35 @@ import {
   type StoredScoreSummary,
 } from "../domain/scoring";
 import { AsyncWriterPool } from "../integrations/attio/pool";
-import { writeScoreToAttio } from "../integrations/attio/writers";
+import {
+  writeScoreToAttio,
+  type AttioWriteOutcome,
+} from "../integrations/attio/writers";
 import { postToSlack } from "../integrations/slack";
-import { recordScoreSnapshot } from "../ledger/scores";
+import {
+  fetchUnsyncedScores,
+  recordCrmSyncResultsBatch,
+  type CrmSyncRecord,
+  type UnsyncedScoreRow,
+} from "../ledger/crm-sync";
+import {
+  recordScoreSnapshotsBatch,
+  type ScoreSnapshotRecord,
+} from "../ledger/scores";
 import { getWarehouseClient } from "../warehouse";
+import type { WarehouseClient } from "../warehouse/types";
 
 export interface ScoreCompaniesPayload {
   limit?: number;
   forceAll?: boolean;
+  dryRun?: boolean;
   sourceRunId?: string;
+}
+
+export interface ScoreCompaniesDeps {
+  warehouse?: WarehouseClient;
+  writeScore?: (score: AccountScore) => Promise<AttioWriteOutcome>;
+  postSlack?: (text: string) => Promise<void>;
 }
 
 interface ScoringCohortRow extends StoredScoreSummary {
@@ -29,9 +49,16 @@ interface ScoringCohortRow extends StoredScoreSummary {
   power_senior_mau_30d: number;
 }
 
-export async function runScoreCompanies(payload?: ScoreCompaniesPayload) {
+export async function runScoreCompanies(
+  payload?: ScoreCompaniesPayload,
+  deps: ScoreCompaniesDeps = {}
+) {
   const startedAt = Date.now();
-  const warehouse = getWarehouseClient();
+  const isProd = process.env.ENVIRONMENT === "production";
+  const isDryRun = Boolean(payload?.dryRun);
+  const warehouse = deps.warehouse ?? getWarehouseClient();
+  const writeScore = deps.writeScore ?? writeScoreToAttio;
+  const notifySlack = deps.postSlack ?? postToSlack;
   const snapshotId = new Date().toISOString().slice(0, 10);
 
   const rows = await warehouse.query<ScoringCohortRow>(
@@ -40,8 +67,16 @@ export async function runScoreCompanies(payload?: ScoreCompaniesPayload) {
   );
 
   if (rows.length === 0) {
-    await postToSlack("ℹ️ *Account scoring* — no enriched companies to score.");
-    return { scored: 0, changed: 0, unchanged: 0, fundingCapped: 0 };
+    await notifySlack("ℹ️ *Account scoring* — no enriched companies to score.");
+    return {
+      scored: 0,
+      changed: 0,
+      unchanged: 0,
+      fundingCapped: 0,
+      gradeCounts: { "A+": 0, A: 0, B: 0, C: 0 },
+      ledgerStats: { written: 0, skipped: 0 },
+      crm: { ok: 0, skipped: 0, failed: 0, replayedFromLedger: 0 },
+    };
   }
 
   let fundingCapped = 0;
@@ -72,37 +107,96 @@ export async function runScoreCompanies(payload?: ScoreCompaniesPayload) {
     }
   }
 
-  // Delta-only writes: persist snapshot to warehouse ledger FIRST, then project to CRM.
-  const ledgerStats = { written: 0, skipped: 0 };
-  const pool = new AsyncWriterPool<AccountScore>(
+  const unchanged = rows.length - changedScores.length;
+
+  if (isDryRun) {
+    console.log(
+      `[dry-run] Account scoring (${snapshotId}): ${rows.length} scored, ${changedScores.length} changed, ${unchanged} unchanged`
+    );
+    return {
+      dryRun: true,
+      scored: rows.length,
+      changed: changedScores.length,
+      unchanged,
+      fundingCapped,
+      gradeCounts,
+    };
+  }
+
+  // ── Phase A: Batch-write changed score snapshots to warehouse ledger ──────────
+  const scoredAt = new Date();
+  const snapshotRecords: ScoreSnapshotRecord[] = changedScores.map((score) => ({
+    snapshotId,
+    score,
+    scoredAt,
+    sourceRunId: payload?.sourceRunId ?? null,
+  }));
+
+  const ledgerStats = await recordScoreSnapshotsBatch(snapshotRecords, warehouse);
+
+  // ── Phase B: Decoupled CRM projection pass from `gtm.company_scores_current` ──
+  // Replays any latest score snapshot whose Attio write previously failed, even
+  // if `changedScores.length === 0` on today's run.
+  const unsyncedScores: UnsyncedScoreRow[] = isProd
+    ? await fetchUnsyncedScores(warehouse, { limit: payload?.limit ?? 5_000 })
+    : changedScores.map((score, idx) => ({
+        eventId: ledgerStats.eventIds[idx] ?? `dev_${score.domain}`,
+        snapshotId,
+        score,
+      }));
+
+  const syncRecords: CrmSyncRecord[] = [];
+  const pool = new AsyncWriterPool<UnsyncedScoreRow>(
     ENRICHMENT_DEFAULTS.crmConcurrency,
-    async (score) => {
-      const persisted = await recordScoreSnapshot(
-        {
-          snapshotId,
-          score,
-          scoredAt: new Date(),
-          sourceRunId: payload?.sourceRunId ?? null,
-        },
-        warehouse
-      );
-      ledgerStats[persisted.status]++;
-      return writeScoreToAttio(score);
+    async (row) => {
+      try {
+        const res = await writeScore(row.score);
+        if (res.status === "written") {
+          syncRecords.push({
+            entityType: "score",
+            entityKey: row.score.domain,
+            targetCrm: "attio",
+            sourceEventId: row.eventId,
+            status: "synced",
+            crmRecordId: res.recordId,
+            lastError: null,
+            syncedAt: new Date(),
+          });
+        }
+        return res.status;
+      } catch (err) {
+        syncRecords.push({
+          entityType: "score",
+          entityKey: row.score.domain,
+          targetCrm: "attio",
+          sourceEventId: row.eventId,
+          status: "failed",
+          lastError: (err as Error).message,
+          syncedAt: null,
+        });
+        throw err;
+      }
     },
-    (s) => s.domain
+    (row) => row.score.domain,
+    1
   );
 
-  pool.enqueue(changedScores);
+  pool.enqueue(unsyncedScores);
   pool.close();
   await pool.drain();
 
-  const wallSeconds = Math.max(1, Math.round((Date.now() - startedAt) / 1_000));
-  const unchanged = rows.length - changedScores.length;
+  if (syncRecords.length > 0) {
+    await recordCrmSyncResultsBatch(syncRecords, warehouse);
+  }
 
-  await postToSlack(
+  const wallSeconds = Math.max(1, Math.round((Date.now() - startedAt) / 1_000));
+  const replayedFromLedger = Math.max(0, unsyncedScores.length - changedScores.length);
+
+  await notifySlack(
     [
       `🎯 *Account scoring complete* (${snapshotId})`,
-      `Scored ${rows.length} accounts in ${wallSeconds}s — ${changedScores.length} changed, ${unchanged} unchanged (delta-skipped)`,
+      `Scored ${rows.length} accounts in ${wallSeconds}s — ${changedScores.length} changed, ${unchanged} unchanged (delta-skipped)` +
+        (replayedFromLedger > 0 ? ` | 🔁 ${replayedFromLedger} CRM replay(s)` : ""),
       `Grades: A+ ${gradeCounts["A+"]} | A ${gradeCounts["A"]} | B ${gradeCounts["B"]} | C ${gradeCounts["C"]}` +
         (fundingCapped > 0 ? ` | 🛡 ${fundingCapped} hallucinated funding cap(s)` : ""),
       `CRM: ${pool.ok} ok, ${pool.skipped} skipped, ${pool.failed} failed | Ledger: ${ledgerStats.written} written, ${ledgerStats.skipped} dev-skipped`,
@@ -115,7 +209,12 @@ export async function runScoreCompanies(payload?: ScoreCompaniesPayload) {
     unchanged,
     fundingCapped,
     gradeCounts,
-    ledgerStats,
-    crm: { ok: pool.ok, skipped: pool.skipped, failed: pool.failed },
+    ledgerStats: { written: ledgerStats.written, skipped: ledgerStats.skipped },
+    crm: {
+      ok: pool.ok,
+      skipped: pool.skipped,
+      failed: pool.failed,
+      replayedFromLedger,
+    },
   };
 }

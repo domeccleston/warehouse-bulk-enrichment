@@ -19,6 +19,16 @@ export const SCORING_CONFIG = {
     funding: 0.2,
   },
 
+  /**
+   * Monotonic headcount scoring bands (evaluated top-down, first match wins).
+   * Enterprise accounts with >=2,000 employees earn full headcount points.
+   */
+  headcountBands: [
+    { minHeadcount: 2_000, points: 100 },
+    { minHeadcount: 500, points: 67 },
+    { minHeadcount: 200, points: 33 },
+  ] as const,
+
   /** Top-tier ICP categories (100 pts). */
   highFitCategories: new Set([
     "Software & SaaS",

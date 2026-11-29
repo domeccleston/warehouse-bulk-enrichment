@@ -41,15 +41,24 @@ WITH ranked AS (
 SELECT
   event_id,
   entity_key AS domain,
+  COALESCE(NULLIF(normalized_payload->>'canonical_domain', ''), entity_key) AS canonical_domain,
   crm_record_id,
   completed_at AS enriched_at,
   normalized_payload->>'name' AS name,
-  (normalized_payload->>'employee_count')::INTEGER AS headcount,
+  CASE
+    WHEN normalized_payload->>'employee_count' ~ '^-?[0-9]+$'
+      THEN (normalized_payload->>'employee_count')::INTEGER
+    ELSE NULL
+  END AS headcount,
   normalized_payload->>'employee_range' AS employee_range,
   normalized_payload->>'industry' AS industry,
   normalized_payload->>'description' AS description,
   normalized_payload->>'linkedin_url' AS linkedin_url,
-  (normalized_payload->>'founded')::INTEGER AS founded,
+  CASE
+    WHEN normalized_payload->>'founded' ~ '^[0-9]{4}$'
+      THEN (normalized_payload->>'founded')::INTEGER
+    ELSE NULL
+  END AS founded,
   normalized_payload->>'funding_stage' AS funding_stage,
   normalized_payload->>'total_funding' AS total_funding,
   normalized_payload->>'country' AS country,
@@ -82,7 +91,11 @@ SELECT
   normalized_payload->>'linkedin_url' AS linkedin_url,
   normalized_payload->>'city' AS city,
   normalized_payload->>'country' AS country,
-  (normalized_payload->>'tenure_months')::INTEGER AS tenure_months,
+  CASE
+    WHEN normalized_payload->>'tenure_months' ~ '^-?[0-9]+$'
+      THEN (normalized_payload->>'tenure_months')::INTEGER
+    ELSE NULL
+  END AS tenure_months,
   normalized_payload->>'employment_type' AS employment_type,
   normalized_payload
 FROM ranked

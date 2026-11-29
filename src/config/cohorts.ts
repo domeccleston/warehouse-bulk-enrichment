@@ -5,6 +5,8 @@ import { SCORING_CONFIG } from "./scoring";
 export const ENRICHMENT_DEFAULTS = {
   /** Skip re-enriching entities enriched more recently than this many days. */
   recencyTtlDays: 365,
+  /** Cooldown before retrying entities whose last enrichment failed (prevents daily re-billing). */
+  failedCooldownDays: 14,
   /** Stage 1: only enrich corporate domains with at least this many distinct users. */
   minUsersPerCompany: 2,
   /** Stage 2: only enrich people at companies with at least this many employees. */
@@ -24,17 +26,39 @@ export const PARALLEL_PROCESSOR_RATES_USD: Record<string, number> = {
 /** Trigger.dev standard compute rate ($/second) for run-level cost visibility. */
 export const TRIGGER_RATE_PER_SECOND_USD = 0.0000338;
 
-function intervalFilter(column: string, days: number, dialect: WarehouseDialect): string {
+function daysAgoExpr(days: number, dialect: WarehouseDialect): string {
   return dialect === "redshift"
-    ? `(${column} IS NULL OR ${column} < CURRENT_DATE - ${days})`
-    : `(${column} IS NULL OR ${column} < NOW() - INTERVAL '${days} days')`;
+    ? `CURRENT_DATE - ${days}`
+    : `NOW() - INTERVAL '${days} days'`;
+}
+
+function intervalFilter(column: string, days: number, dialect: WarehouseDialect): string {
+  return `(${column} IS NULL OR ${column} < ${daysAgoExpr(days, dialect)})`;
+}
+
+function recentFailureExclusion(
+  entityType: "company" | "person",
+  keyExpr: string,
+  dialect: WarehouseDialect
+): string {
+  return `NOT EXISTS (
+    SELECT 1
+    FROM gtm.enrichment_events fe
+    WHERE fe.entity_type = '${entityType}'
+      AND fe.entity_key = ${keyExpr}
+      AND fe.provider = 'parallel'
+      AND fe.outcome = 'failed'
+      AND fe.completed_at >= ${daysAgoExpr(ENRICHMENT_DEFAULTS.failedCooldownDays, dialect)}
+  )`;
 }
 
 /**
  * Stage 1 Cohort SQL: corporate domains with >= N distinct users, ordered by
- * product activity, excluding domains enriched within the last `recencyTtlDays`.
+ * distinct user count (`user_count DESC, domain ASC`), excluding domains
+ * enriched within `recencyTtlDays` or failed within `failedCooldownDays`.
  *
- * Customize `analytics.users` and `analytics.events` to match your own schema.
+ * Customize `analytics.users` (or join `analytics.events` if you want to
+ * prioritize by recent product activity) to match your own schema.
  */
 export function buildCompanyCohortSql(options: {
   fetchLimit: number;
@@ -44,17 +68,18 @@ export function buildCompanyCohortSql(options: {
   const limit = Math.min(5_000, Math.max(1, Math.trunc(options.fetchLimit)));
   const recencyClause = options.force
     ? ""
-    : `AND ${intervalFilter("ce.enriched_at", ENRICHMENT_DEFAULTS.recencyTtlDays, options.dialect)}`;
+    : `AND ${intervalFilter("ce.enriched_at", ENRICHMENT_DEFAULTS.recencyTtlDays, options.dialect)}
+  AND ${recentFailureExclusion("company", "m.domain", options.dialect)}`;
 
   return `
 WITH multi_user_domains AS (
   SELECT
-    LOWER(SPLIT_PART(u.email, '@', 2)) AS domain,
+    TRIM(LOWER(SPLIT_PART(u.email, '@', 2))) AS domain,
     COUNT(DISTINCT u.id) AS user_count
   FROM analytics.users u
   WHERE u.deleted_at IS NULL
     AND ${personalEmailWhereClause("u.email")}
-  GROUP BY LOWER(SPLIT_PART(u.email, '@', 2))
+  GROUP BY TRIM(LOWER(SPLIT_PART(u.email, '@', 2)))
   HAVING COUNT(DISTINCT u.id) >= ${ENRICHMENT_DEFAULTS.minUsersPerCompany}
 )
 SELECT
@@ -72,7 +97,8 @@ LIMIT ${limit};
 
 /**
  * Stage 2 Cohort SQL: users at already-enriched companies with headcount >= threshold,
- * excluding personal emails and anyone enriched within `recencyTtlDays`.
+ * excluding personal/disposable/academic emails, anyone enriched within
+ * `recencyTtlDays`, and anyone whose last enrichment failed within `failedCooldownDays`.
  */
 export function buildPeopleCohortSql(options: {
   fetchLimit: number;
@@ -85,19 +111,20 @@ export function buildPeopleCohortSql(options: {
     options.minHeadcount ?? ENRICHMENT_DEFAULTS.minCompanyHeadcountForPeople;
   const recencyClause = options.force
     ? ""
-    : `AND ${intervalFilter("pe.enriched_at", ENRICHMENT_DEFAULTS.recencyTtlDays, options.dialect)}`;
+    : `AND ${intervalFilter("pe.enriched_at", ENRICHMENT_DEFAULTS.recencyTtlDays, options.dialect)}
+  AND ${recentFailureExclusion("person", "TRIM(LOWER(u.email))", options.dialect)}`;
 
   return `
 SELECT
-  LOWER(u.email) AS email,
-  LOWER(SPLIT_PART(u.email, '@', 2)) AS domain,
+  TRIM(LOWER(u.email)) AS email,
+  TRIM(LOWER(SPLIT_PART(u.email, '@', 2))) AS domain,
   u.full_name,
   ce.name AS company
 FROM analytics.users u
 JOIN gtm.company_enrichment_current ce
-  ON ce.domain = LOWER(SPLIT_PART(u.email, '@', 2))
+  ON ce.domain = TRIM(LOWER(SPLIT_PART(u.email, '@', 2)))
 LEFT JOIN gtm.person_enrichment_current pe
-  ON pe.email = LOWER(u.email)
+  ON pe.email = TRIM(LOWER(u.email))
 WHERE u.deleted_at IS NULL
   AND ${personalEmailWhereClause("u.email")}
   AND ce.headcount >= ${Math.trunc(minHeadcount)}
@@ -118,26 +145,20 @@ export function buildScoringCohortSql(options: {
   limit?: number;
 }): string {
   const seniorList = SCORING_CONFIG.seniorityTitles.map((s) => `'${s}'`).join(", ");
-  const last30 =
-    options.dialect === "redshift"
-      ? "CURRENT_DATE - 30"
-      : "NOW() - INTERVAL '30 days'";
-  const last60 =
-    options.dialect === "redshift"
-      ? "CURRENT_DATE - 60"
-      : "NOW() - INTERVAL '60 days'";
+  const last30 = daysAgoExpr(30, options.dialect);
+  const last60 = daysAgoExpr(60, options.dialect);
   const limitClause = options.limit ? `LIMIT ${Math.max(1, Math.trunc(options.limit))}` : "";
 
   return `
 WITH user_activity AS (
   SELECT
-    LOWER(SPLIT_PART(u.email, '@', 2)) AS domain,
+    TRIM(LOWER(SPLIT_PART(u.email, '@', 2))) AS domain,
     u.id AS user_id,
     CASE WHEN pe.seniority IN (${seniorList}) THEN TRUE ELSE FALSE END AS is_senior,
     COUNT(CASE WHEN e.occurred_at >= ${last30} THEN 1 END) AS events_30d,
     COUNT(CASE WHEN e.occurred_at >= ${last60} AND e.occurred_at < ${last30} THEN 1 END) AS events_prev_30d
   FROM analytics.users u
-  LEFT JOIN gtm.person_enrichment_current pe ON pe.email = LOWER(u.email)
+  LEFT JOIN gtm.person_enrichment_current pe ON pe.email = TRIM(LOWER(u.email))
   LEFT JOIN analytics.events e ON e.user_id = u.id AND e.occurred_at >= ${last60}
   WHERE u.deleted_at IS NULL
     AND ${personalEmailWhereClause("u.email")}

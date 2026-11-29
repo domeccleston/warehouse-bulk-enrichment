@@ -1,5 +1,5 @@
 import { Pool } from "pg";
-import type { WarehouseClient } from "./types";
+import type { WarehouseClient, WarehouseQueryOptions } from "./types";
 
 export class PostgresWarehouseClient implements WarehouseClient {
   readonly dialect = "postgres" as const;
@@ -12,13 +12,22 @@ export class PostgresWarehouseClient implements WarehouseClient {
     this.pool = new Pool({ connectionString, max: 5 });
   }
 
-  async query<T = Record<string, unknown>>(sql: string): Promise<T[]> {
-    const result = await this.pool.query(sql);
+  async query<T = Record<string, unknown>>(
+    sql: string,
+    options?: WarehouseQueryOptions
+  ): Promise<T[]> {
+    const result = options?.params?.length
+      ? await this.pool.query(sql, options.params)
+      : await this.pool.query(sql);
     return result.rows as T[];
   }
 
-  async execute(sql: string): Promise<void> {
-    await this.pool.query(sql);
+  async execute(sql: string, options?: WarehouseQueryOptions): Promise<void> {
+    if (options?.params?.length) {
+      await this.pool.query(sql, options.params);
+    } else {
+      await this.pool.query(sql);
+    }
   }
 
   async close(): Promise<void> {

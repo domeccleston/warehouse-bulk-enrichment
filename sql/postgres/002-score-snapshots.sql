@@ -13,10 +13,14 @@ CREATE TABLE IF NOT EXISTS gtm.company_score_snapshots (
   engagement_grade  VARCHAR(8) NOT NULL,
   final_score       NUMERIC(5,1) NOT NULL,
   final_grade       VARCHAR(8) NOT NULL,
+  score_breakdown   JSONB,
   scored_at         TIMESTAMPTZ NOT NULL,
   source_run_id     VARCHAR(256),
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE gtm.company_score_snapshots
+  ADD COLUMN IF NOT EXISTS score_breakdown JSONB;
 
 CREATE INDEX IF NOT EXISTS idx_company_score_snapshots_lookup
   ON gtm.company_score_snapshots (domain, scored_at DESC);
@@ -39,6 +43,7 @@ SELECT
   engagement_grade,
   final_score,
   final_grade,
+  score_breakdown,
   scored_at,
   source_run_id
 FROM ranked

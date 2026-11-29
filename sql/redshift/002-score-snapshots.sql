@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS gtm.company_score_snapshots (
   engagement_grade  VARCHAR(8) NOT NULL,
   final_score       DECIMAL(5,1) NOT NULL,
   final_grade       VARCHAR(8) NOT NULL,
+  score_breakdown   SUPER,
   scored_at         TIMESTAMPTZ NOT NULL,
   source_run_id     VARCHAR(256),
   created_at        TIMESTAMPTZ NOT NULL DEFAULT GETDATE()
@@ -35,6 +36,7 @@ SELECT
   engagement_grade,
   final_score,
   final_grade,
+  score_breakdown,
   scored_at,
   source_run_id
 FROM ranked

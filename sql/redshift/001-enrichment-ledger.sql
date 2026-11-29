@@ -40,15 +40,24 @@ WITH ranked AS (
 SELECT
   event_id,
   entity_key AS domain,
+  COALESCE(NULLIF(normalized_payload.canonical_domain::VARCHAR, ''), entity_key) AS canonical_domain,
   crm_record_id,
   completed_at AS enriched_at,
   normalized_payload.name::VARCHAR AS name,
-  normalized_payload.employee_count::INTEGER AS headcount,
+  CASE
+    WHEN IS_INTEGER(normalized_payload.employee_count)
+      THEN normalized_payload.employee_count::INTEGER
+    ELSE NULL
+  END AS headcount,
   normalized_payload.employee_range::VARCHAR AS employee_range,
   normalized_payload.industry::VARCHAR AS industry,
   normalized_payload.description::VARCHAR AS description,
   normalized_payload.linkedin_url::VARCHAR AS linkedin_url,
-  normalized_payload.founded::INTEGER AS founded,
+  CASE
+    WHEN IS_INTEGER(normalized_payload.founded)
+      THEN normalized_payload.founded::INTEGER
+    ELSE NULL
+  END AS founded,
   normalized_payload.funding_stage::VARCHAR AS funding_stage,
   normalized_payload.total_funding::VARCHAR AS total_funding,
   normalized_payload.country::VARCHAR AS country,
@@ -81,7 +90,11 @@ SELECT
   normalized_payload.linkedin_url::VARCHAR AS linkedin_url,
   normalized_payload.city::VARCHAR AS city,
   normalized_payload.country::VARCHAR AS country,
-  normalized_payload.tenure_months::INTEGER AS tenure_months,
+  CASE
+    WHEN IS_INTEGER(normalized_payload.tenure_months)
+      THEN normalized_payload.tenure_months::INTEGER
+    ELSE NULL
+  END AS tenure_months,
   normalized_payload.employment_type::VARCHAR AS employment_type,
   normalized_payload
 FROM ranked

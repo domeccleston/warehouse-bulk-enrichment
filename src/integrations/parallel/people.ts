@@ -15,6 +15,13 @@ export interface EnrichedPerson {
   employment_type: "Direct" | "Partner" | "Unknown" | "No data found";
 }
 
+const VALID_EMPLOYMENT_TYPES = new Set<EnrichedPerson["employment_type"]>([
+  "Direct",
+  "Partner",
+  "Unknown",
+  "No data found",
+]);
+
 export const PERSON_INPUT_SCHEMA = {
   type: "json",
   json_schema: {
@@ -90,3 +97,87 @@ export const PERSON_OUTPUT_SCHEMA = {
     },
   },
 };
+
+export function toEnrichedPerson(out: Partial<EnrichedPerson>): EnrichedPerson {
+  const rawTenure =
+    typeof out.tenure_months === "number"
+      ? out.tenure_months
+      : typeof out.tenure_months === "string"
+        ? Number(out.tenure_months)
+        : 0;
+  const tenure =
+    Number.isFinite(rawTenure) && rawTenure >= 0 ? Math.round(rawTenure) : 0;
+
+  const employmentType =
+    out.employment_type && VALID_EMPLOYMENT_TYPES.has(out.employment_type)
+      ? out.employment_type
+      : "Unknown";
+
+  return {
+    job_title: typeof out.job_title === "string" ? out.job_title.trim() : "",
+    department:
+      typeof out.department === "string" && out.department.trim()
+        ? out.department.trim()
+        : "Unknown",
+    seniority:
+      typeof out.seniority === "string" && out.seniority.trim()
+        ? out.seniority.trim()
+        : "Unknown",
+    linkedin_url: typeof out.linkedin_url === "string" ? out.linkedin_url.trim() : "",
+    city: typeof out.city === "string" ? out.city.trim() : "",
+    country: typeof out.country === "string" ? out.country.trim() : "",
+    tenure_months: tenure,
+    employment_type: employmentType,
+  };
+}
+
+/** Deterministic mock person enrichment for `--mock` local runs. */
+export function mockParallelPersonOutput(email: string): EnrichedPerson {
+  const local = email.trim().toLowerCase().split("@")[0] ?? "user";
+  if (local === "ada" || local === "vp") {
+    return {
+      job_title: "VP Engineering",
+      department: "Engineering",
+      seniority: "VP",
+      linkedin_url: `https://www.linkedin.com/in/${local}-mock`,
+      city: "San Francisco",
+      country: "US",
+      tenure_months: 30,
+      employment_type: "Direct",
+    };
+  }
+  if (local === "grace" || local === "maya") {
+    return {
+      job_title: "Director of Platform",
+      department: "Engineering",
+      seniority: "Director",
+      linkedin_url: `https://www.linkedin.com/in/${local}-mock`,
+      city: "London",
+      country: "GB",
+      tenure_months: 22,
+      employment_type: "Direct",
+    };
+  }
+  if (local === "alan" || local === "karri" || local === "founder") {
+    return {
+      job_title: "CTO",
+      department: "Engineering",
+      seniority: "C-Level",
+      linkedin_url: `https://www.linkedin.com/in/${local}-mock`,
+      city: "San Francisco",
+      country: "US",
+      tenure_months: 48,
+      employment_type: "Direct",
+    };
+  }
+  return {
+    job_title: "Senior Software Engineer",
+    department: "Engineering",
+    seniority: "Senior IC",
+    linkedin_url: `https://www.linkedin.com/in/${local}-mock`,
+    city: "New York",
+    country: "US",
+    tenure_months: 14,
+    employment_type: "Direct",
+  };
+}

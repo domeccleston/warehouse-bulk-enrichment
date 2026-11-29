@@ -1,17 +1,66 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   DescribeStatementCommand,
   ExecuteStatementCommand,
   GetStatementResultCommand,
 } from "@aws-sdk/client-redshift-data";
+import { parseSqlStatements } from "./migrations";
 import { RedshiftDataWarehouseClient } from "./redshift-data-api";
-import { sqlJson, sqlString } from "./sql";
+import {
+  fitJsonForDialect,
+  REDSHIFT_MAX_JSON_BYTES,
+  sqlJson,
+  sqlString,
+} from "./sql";
 
 describe("SQL literal helpers", () => {
-  test("escapes single quotes and formats JSON per dialect", () => {
+  test("escapes single quotes, formats JSON per dialect, and caps oversized Redshift JSON", () => {
     expect(sqlString("O'Reilly")).toBe("'O''Reilly'");
     expect(sqlJson({ a: 1 }, "postgres")).toBe("'{\"a\":1}'::JSONB");
     expect(sqlJson({ a: 1 }, "redshift")).toBe("JSON_PARSE('{\"a\":1}')");
+
+    const huge = { big: "x".repeat(70_000), keepKey: true };
+    const rsJson = fitJsonForDialect(huge, "redshift")!;
+    expect(Buffer.byteLength(rsJson, "utf8")).toBeLessThanOrEqual(
+      REDSHIFT_MAX_JSON_BYTES
+    );
+    expect(JSON.parse(rsJson)._truncated).toBe(true);
+    expect(JSON.parse(rsJson).keys).toContain("big");
+  });
+});
+
+describe("migration SQL parser", () => {
+  test("strips leading -- comments without dropping CREATE SCHEMA or CREATE TABLE", () => {
+    const pg001 = readFileSync(
+      join(process.cwd(), "sql", "postgres", "001-enrichment-ledger.sql"),
+      "utf8"
+    );
+    const pg002 = readFileSync(
+      join(process.cwd(), "sql", "postgres", "002-score-snapshots.sql"),
+      "utf8"
+    );
+    const rs001 = readFileSync(
+      join(process.cwd(), "sql", "redshift", "001-enrichment-ledger.sql"),
+      "utf8"
+    );
+
+    const stmts1 = parseSqlStatements(pg001);
+    expect(stmts1[0]).toBe("CREATE SCHEMA IF NOT EXISTS gtm");
+    expect(stmts1.some((s) => s.startsWith("CREATE TABLE IF NOT EXISTS gtm.enrichment_events"))).toBe(true);
+
+    const stmts2 = parseSqlStatements(pg002);
+    expect(stmts2[0]).toContain("CREATE TABLE IF NOT EXISTS gtm.company_score_snapshots");
+
+    const rsStmts1 = parseSqlStatements(rs001);
+    expect(rsStmts1[0]).toBe("CREATE SCHEMA IF NOT EXISTS gtm");
+  });
+
+  test("preserves -- inside single-quoted string literals", () => {
+    const sql = `-- leading comment\nSELECT 'keep -- this; literal' AS note; -- trailing comment\nSELECT 1;`;
+    const stmts = parseSqlStatements(sql);
+    expect(stmts).toEqual(["SELECT 'keep -- this; literal' AS note", "SELECT 1"]);
   });
 });
 
