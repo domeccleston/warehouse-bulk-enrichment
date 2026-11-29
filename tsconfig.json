@@ -11,5 +11,5 @@
     "noEmit": true,
     "types": ["bun"]
   },
-  "include": ["src/**/*.ts", "trigger/**/*.ts", "scripts/**/*.ts", "trigger.config.ts"]
+  "include": ["src/**/*.ts", "trigger/**/*.ts", "scripts/**/*.ts", "demo/**/*.ts", "trigger.config.ts"]
 }

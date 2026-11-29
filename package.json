@@ -1,15 +1,34 @@
 {
   "name": "warehouse-bulk-enrichment",
   "version": "0.1.0",
+  "description": "Three-stage warehouse-first bulk enrichment & account scoring pipeline (Postgres or AWS Redshift Data API → Trigger.dev → Parallel AI → Append-Only Ledger → CRM + Slack spend alerts).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/domeccleston/warehouse-bulk-enrichment.git"
+  },
+  "keywords": [
+    "gtm",
+    "revops",
+    "enrichment",
+    "lead-scoring",
+    "parallel-ai",
+    "trigger-dev",
+    "attio",
+    "redshift",
+    "postgres"
+  ],
   "private": true,
   "type": "module",
   "scripts": {
+    "demo": "bun --watch demo/server.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "check": "bun run typecheck && bun test",
     "migrate": "bun scripts/migrate.ts",
     "run:companies": "bun scripts/run-local.ts companies",
     "run:people": "bun scripts/run-local.ts people",
+    "run:score": "bun scripts/run-local.ts score",
     "trigger:dev": "bunx trigger.dev@4.5.3 dev",
     "trigger:deploy": "bunx trigger.dev@4.5.3 deploy"
   },

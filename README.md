@@ -1,55 +1,80 @@
-# Warehouse-First Bulk Enrichment Pipeline
+# Warehouse Bulk Enrichment
 
-A production-grade, two-stage daily bulk enrichment template built on **SQL + Trigger.dev + Parallel AI Task Groups + Append-Only Warehouse Ledger + Attio CRM + Slack Cost Telemetry**.
+[![CI](https://github.com/domeccleston/warehouse-bulk-enrichment/actions/workflows/ci.yml/badge.svg)](https://github.com/domeccleston/warehouse-bulk-enrichment/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Designed for product-led / high-volume B2B teams that want to surface enterprise buyers inside self-serve signups at roughly **1/10th the unit cost** of no-code enrichment platforms — without ever paying an enrichment API twice on a CRM retry.
+Enrich self-serve signups and score enterprise accounts directly from your SQL warehouse—using **Parallel AI**, **Trigger.dev**, an **append-only warehouse ledger**, and **Attio CRM**.
 
-```text
-Stage 1 (05:00 UTC) — Company Enrichment
-  Warehouse Cohort SQL (corporate domains with >=2 users, not enriched in 365d)
-     │
-     ▼
-  Parallel AI Task Groups (5 concurrent groups, 99% straggler grace cutoff, SSE stream)
-     │
-     ▼
-  1. Write to Warehouse Ledger FIRST (`gtm.enrichment_events` — idempotent UPSERT/MERGE)
-  2. Project to CRM (`AsyncWriterPool`, concurrency=5, 429/5xx backoff)
-  3. Post exact run cost (Parallel + Trigger.dev) to Slack
+Built for product-led teams that want to surface enterprise buyers at ~$0.01/enrichment without paying twice on CRM retries or maintaining brittle no-code tables.
 
-Stage 2 (05:30 UTC) — People Enrichment
-  Warehouse Cohort SQL (users at companies with headcount >= 100 from Stage 1)
-     │
-     ▼
-  Parallel AI Task Groups (`base` tier @ $0.01/call) → Ledger FIRST → CRM → Slack spend alert
-```
+---
 
-## Five patterns this template encodes
-
-1. **Two-stage SQL funnel**: Instead of enriching every signup, Stage 1 enriches multi-user corporate domains to get headcount, and Stage 2 only enriches people at companies clearing your ICP size threshold (e.g. ≥100 employees).
-2. **Warehouse-first append-only ledger (`gtm.enrichment_events` + `*_current` views)**: Every completed enrichment is written idempotently (`sha256(provider:operation:entity:key:runId)`) *before* projecting to Attio/CRM. If the CRM rate-limits or fails, retries read from your ledger and never pay Parallel twice.
-3. **Dual warehouse adapter (`postgres` default + `redshift` Data API)**: Works out of the box with Postgres / Supabase / Neon via `DATABASE_URL`, or flip `WAREHOUSE_DRIVER=redshift` to use the **AWS Redshift Serverless Data API** with IAM roles / Secrets Manager (zero VPC peering or static DB passwords).
-4. **Streaming bounded-concurrency sink + straggler cutoff**: Parallel Task Groups stream SSE completions straight into `AsyncWriterPool` while running, and cancel 1% tail stragglers after a 30-second grace period so a single stuck task never hangs a 1,000-record run.
-5. **Exact per-run spend visibility + safe-by-default non-prod guards**: Every run posts exact Parallel API + Trigger.dev compute cost to Slack. Outside `ENVIRONMENT=production`, ledger writes and CRM upserts are skipped and cron schedules downgrade to manual-only tasks.
-
-## Quickstart
+## Try it locally (30 seconds, no API keys or database)
 
 Requires [Bun](https://bun.sh/) 1.2+.
 
 ```bash
+git clone https://github.com/domeccleston/warehouse-bulk-enrichment.git
+cd warehouse-bulk-enrichment
 bun install
-cp .env.example .env
-bun run check        # strict TypeScript check + offline unit tests
+bun run demo
 ```
 
-### 1. Create the enrichment ledger schema
+Open **http://localhost:3001** to step through all three stages against a seeded in-memory warehouse:
 
-For **Postgres / Supabase / Neon** (default):
+- Run **Stage 1 → Stage 2 → Stage 3** and watch exact per-run Slack spend & grade summaries appear.
+- Toggle **Simulate CRM 429** on Stage 1, then re-run Stage 1 to see the **ledger-first retry** sync the failed record with **$0.00** extra Parallel API spend.
+- Re-run **Stage 3** to see **delta-only CRM writes** (`0 changed, N skipped`) and test the **hallucinated funding sanity cap** (`<50` headcount + `≥$1B` funding) in the live Fit × Engagement calculator.
+
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+  SQL["Warehouse Cohort SQL<br/>(Postgres or Redshift Data API)"] --> S1["Stage 1 · 05:00 UTC<br/>Enrich multi-user domains"]
+  S1 --> L1["Ledger FIRST<br/>gtm.enrichment_events"]
+  L1 --> S2["Stage 2 · 05:30 UTC<br/>Enrich people at ≥100 HC"]
+  S2 --> L1
+  L1 --> S3["Stage 3 · 06:00 UTC<br/>Fit × Engagement Score"]
+  S3 --> L2["gtm.company_score_snapshots<br/>(delta-only CRM writes)"]
+  L1 -.-> CRM["Attio CRM<br/>(AsyncWriterPool)"]
+  L2 -.-> CRM
+  S1 -.-> Slack["Slack Spend Telemetry<br/>(exact $/run)"]
+  S2 -.-> Slack
+  S3 -.-> Slack
+```
+
+1. **Stage 1 — Company Enrichment (`05:00 UTC`)**: Queries corporate domains with ≥2 users not enriched in the last 365 days, runs Parallel Task Groups (with 99% straggler grace cutoff), persists to `gtm.enrichment_events` **before** upserting Attio, and posts exact Parallel + Trigger.dev spend to Slack.
+2. **Stage 2 — People Enrichment (`05:30 UTC`)**: Joins Stage 1's `gtm.company_enrichment_current` view to enrich only users at companies with ≥100 employees—capturing job title, department, seniority, and LinkedIn URL.
+3. **Stage 3 — Account Scoring (`06:00 UTC`)**: Combines **Fit** (category, headcount, funding with hallucination cap) and **Engagement** (MAU, senior MAU, power senior users, MoM growth) into an `A+` / `A` / `B` / `C` priority score, writes immutable daily snapshots to `gtm.company_score_snapshots`, and projects **only changed scores** to Attio.
+
+---
+
+## Customize cohorts and scoring
+
+- **Cohort SQL & thresholds**: [`src/config/cohorts.ts`](src/config/cohorts.ts) — point `analytics.users` and `analytics.events` to your schema, and adjust `minUsersPerCompany`, `minCompanyHeadcountForPeople`, and `recencyTtlDays`.
+- **Fit × Engagement weights**: [`src/config/scoring.ts`](src/config/scoring.ts) — customize ICP categories, priority weights (`0.33 × Fit + 0.67 × Engagement`), senior titles, and engagement ramps.
+
+```bash
+bun run check   # strict TypeScript check + offline unit tests
+```
+
+---
+
+## Connect your warehouse & deploy
+
+Copy `.env.example` to `.env`, choose your warehouse driver, and run migrations:
+
+### Option A: Postgres / Supabase / Neon (default)
 
 ```bash
 WAREHOUSE_DRIVER=postgres DATABASE_URL=postgres://... bun run migrate
 ```
 
-For **AWS Redshift Serverless Data API**:
+### Option B: AWS Redshift Serverless Data API (zero VPC / static creds)
+
+Uses the standard AWS SDK IAM credential chain (or an optional `REDSHIFT_SECRET_ARN`):
 
 ```bash
 WAREHOUSE_DRIVER=redshift \
@@ -59,66 +84,46 @@ REDSHIFT_DATABASE=analytics \
 bun run migrate
 ```
 
-### 2. Customize your cohort SQL
+### Run a manual sample locally
 
-Edit [`src/config/cohorts.ts`](src/config/cohorts.ts) to point `analytics.users` to your own users table, adjust `minUsersPerCompany` / `minCompanyHeadcountForPeople`, and tune `recencyTtlDays`.
-
-### 3. Run a small manual sample locally
-
-With `ENVIRONMENT=development` (default), Parallel executes and prints results while warehouse ledger and Attio writes are safely dry-run skipped:
+With `ENVIRONMENT=development` (default), warehouse ledger and CRM writes are safely dry-run skipped:
 
 ```bash
 bun run run:companies --domains stripe.com,linear.app
 bun run run:people --emails ada@stripe.com
+bun run run:score --limit 25
 ```
 
-Or pull a bounded slice from your warehouse queue:
+### Deploy schedules on Trigger.dev
 
 ```bash
-bun run run:companies --limit 10
-bun run run:people --limit 10
+bun run trigger:dev
+bun run trigger:deploy
 ```
 
-Set `ENVIRONMENT=production` once you've verified the sample output.
+Cron schedules only register when `ENVIRONMENT=production` is set in Trigger.dev; staging and dev deployments expose the same task IDs as manual-only tasks.
 
-### 4. Deploy scheduled pipelines on Trigger.dev
+---
 
-```bash
-bun run trigger:dev     # local Trigger.dev worker
-bun run trigger:deploy  # deploy company-enrichment & people-enrichment tasks + crons
-```
-
-Schedules only activate when `ENVIRONMENT=production` is set in your Trigger.dev environment variables.
-
-## Unit economics example (Parallel `base` tier)
-
-At $0.01/call on Parallel's `base` processor:
-- **100,000 enrichments / month** ≈ **$1,000 / month**
-- Every daily run posts exact spend (`submitted × processorRate` + Trigger.dev compute seconds) to Slack so RevOps and Finance can track burn against forecast in real time.
-
-## Repository layout
+## Project structure
 
 ```text
+demo/                        # Zero-dependency local 3-stage simulator (`bun run demo`)
 sql/
-  postgres/001-enrichment-ledger.sql   # JSONB append-only ledger + *_current views
-  redshift/001-enrichment-ledger.sql   # SUPER append-only ledger + *_current views
+  postgres/                  # Enrichment ledger + score snapshots migrations (JSONB)
+  redshift/                  # Enrichment ledger + score snapshots migrations (SUPER)
 src/
-  config/cohorts.ts                    # Editable Stage 1 & Stage 2 cohort SQL + thresholds
-  domain/email-domains.ts              # Shared personal-email SQL filter + contractor stripping
-  domain/cost.ts                       # Exact Parallel + Trigger.dev spend calculator & Slack report
-  warehouse/                           # Minimal WarehouseClient (Postgres + Redshift Data API)
-  ledger/events.ts                     # Deterministic SHA-256 eventId + idempotent UPSERT/MERGE
-  integrations/parallel/               # Task Group batching, 99% straggler cutoff, SSE streaming
-  integrations/attio/                  # Guarded REST client + AsyncWriterPool + company/person writers
-  pipelines/                           # Stage 1 (company) & Stage 2 (people) orchestration
-trigger/
-  company-enrichment.ts                # Trigger.dev task + prod-only cron (05:00 UTC)
-  people-enrichment.ts                 # Trigger.dev task + prod-only cron (05:30 UTC)
-scripts/
-  migrate.ts                           # Dialect-aware ledger migration runner
-  run-local.ts                         # Manual CLI runner (--limit / --domains / --emails)
+  config/                    # Editable SQL cohorts (`cohorts.ts`) & scoring rules (`scoring.ts`)
+  domain/                    # Personal-email filter, Fit × Engagement scoring, exact spend math
+  warehouse/                 # Minimal WarehouseClient (Postgres + Redshift Data API)
+  ledger/                    # Idempotent SHA-256 upserts (`ON CONFLICT` / `MERGE`)
+  integrations/parallel/     # Parallel Task Groups batching, straggler cutoff, SSE streaming
+  integrations/attio/        # Prod-guarded REST client + bounded AsyncWriterPool + writers
+  pipelines/                 # Stage 1 (companies), Stage 2 (people), Stage 3 (scoring)
+trigger/                     # Trigger.dev tasks + production-only cron schedules
+scripts/                     # Migration runner + manual CLI runner
 ```
 
 ## License
 
-MIT
+[MIT](LICENSE)

@@ -1,3 +1,4 @@
+import type { AccountScore } from "../../domain/scoring";
 import type { EnrichedCompany } from "../parallel/company";
 import type { EnrichedPerson } from "../parallel/people";
 import { attioWriteJson, type WriteResult } from "./client";
@@ -44,6 +45,34 @@ export async function writePersonToAttio(
     {
       method: "PUT",
       body: JSON.stringify({ data: { values } }),
+    }
+  );
+  return result.status;
+}
+
+/**
+ * Projects an account's Fit, Engagement, and Priority scores into Attio.
+ * Expects custom company attributes `fit_score`, `fit_grade`, `engagement_score`,
+ * `engagement_grade`, `priority_score`, and `priority_grade`.
+ */
+export async function writeScoreToAttio(score: AccountScore): Promise<WriteResult> {
+  const result = await attioWriteJson(
+    "/objects/companies/records?matching_attribute=domains",
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        data: {
+          values: {
+            domains: [{ domain: score.domain }],
+            fit_score: score.fit.score,
+            fit_grade: score.fit.grade,
+            engagement_score: score.engagement.score,
+            engagement_grade: score.engagement.grade,
+            priority_score: score.finalScore,
+            priority_grade: score.finalGrade,
+          },
+        },
+      }),
     }
   );
   return result.status;

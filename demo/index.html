@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Warehouse Bulk Enrichment — Local Demo</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --surface: #f7f7f8;
+        --border: #e2e2e6;
+        --text: #111113;
+        --muted: #62626c;
+        --accent: #111113;
+        --accent-fg: #ffffff;
+        --ok: #15803d;
+        --ok-bg: rgba(21, 128, 61, 0.1);
+        --warn: #b45309;
+        --warn-bg: rgba(180, 83, 9, 0.1);
+        --muted-bg: rgba(100, 100, 110, 0.1);
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0c0c0e;
+          --surface: #151518;
+          --border: #27272c;
+          --text: #f4f4f6;
+          --muted: #9898a3;
+          --accent: #f4f4f6;
+          --accent-fg: #0c0c0e;
+          --ok: #4ade80;
+          --ok-bg: rgba(74, 222, 128, 0.12);
+          --warn: #fbbf24;
+          --warn-bg: rgba(251, 191, 36, 0.12);
+          --muted-bg: rgba(160, 160, 175, 0.12);
+        }
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.45; }
+      .wrap { max-width: 1080px; margin: 0 auto; padding: 1.75rem 1.25rem 3rem; }
+      header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.75rem; margin-bottom: 1.25rem; }
+      header h1 { font-size: 1.25rem; margin: 0; }
+      header p { margin: 0; font-size: 0.85rem; color: var(--muted); }
+      .toolbar {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem;
+        padding: 0.85rem 1rem; background: var(--surface); border: 1px solid var(--border);
+        border-radius: 10px; margin-bottom: 1rem;
+      }
+      button {
+        padding: 0.5rem 0.85rem; border-radius: 6px; font: inherit; font-size: 0.84rem;
+        font-weight: 600; cursor: pointer; border: 1px solid var(--border);
+        background: var(--bg); color: var(--text);
+      }
+      button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+      label.toggle { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; color: var(--muted); margin-left: 0.5rem; cursor: pointer; }
+      .stats { margin-left: auto; display: flex; gap: 1rem; font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+      .stats strong { color: var(--text); }
+      .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem; margin-bottom: 1rem; }
+      h2 { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 0.75rem; }
+      table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+      th, td { text-align: left; padding: 0.5rem 0.55rem; border-bottom: 1px solid var(--border); }
+      th { color: var(--muted); font-weight: 600; font-size: 0.75rem; }
+      .badge { display: inline-block; padding: 0.15rem 0.45rem; border-radius: 5px; font-size: 0.75rem; font-weight: 600; }
+      .badge.ok { background: var(--ok-bg); color: var(--ok); }
+      .badge.warn { background: var(--warn-bg); color: var(--warn); }
+      .badge.muted { background: var(--muted-bg); color: var(--muted); }
+      .two-col { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 1rem; }
+      @media (max-width: 820px) { .two-col { grid-template-columns: 1fr; } .stats { margin-left: 0; } }
+      .slack-item { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 0.65rem 0.75rem; margin-bottom: 0.5rem; }
+      .slack-meta { display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--muted); margin-bottom: 0.35rem; }
+      pre { margin: 0; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.76rem; }
+      .calc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.55rem; }
+      .calc-grid label { display: block; font-size: 0.75rem; color: var(--muted); }
+      .calc-grid input, .calc-grid select {
+        width: 100%; margin-top: 0.2rem; padding: 0.4rem 0.5rem; border-radius: 6px;
+        border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; font-size: 0.83rem;
+      }
+      .score-out {
+        margin-top: 0.75rem; padding: 0.65rem 0.75rem; background: var(--bg);
+        border: 1px solid var(--border); border-radius: 8px; display: flex;
+        justify-content: space-between; align-items: center; font-size: 0.84rem;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>Warehouse Bulk Enrichment + Scoring — Local Demo</h1>
+        <p>Step through all 3 stages with zero API keys. Try simulating a CRM failure on Stage 1, then re-running Stage 1 ($0.00 extra Parallel spend).</p>
+      </header>
+
+      <div class="toolbar">
+        <button class="primary" id="btn-s1">1. Enrich Companies</button>
+        <button class="primary" id="btn-s2">2. Enrich People (≥100 HC)</button>
+        <button class="primary" id="btn-s3">3. Score Accounts</button>
+        <button id="btn-reset">Reset</button>
+        <label class="toggle">
+          <input type="checkbox" id="fail-crm" />
+          Simulate CRM 429 on <code>monzo.com</code>
+        </label>
+        <div class="stats" id="stats"></div>
+      </div>
+
+      <section class="card" style="overflow-x: auto;">
+        <h2>Warehouse Ledger &amp; Funnel State</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Domain</th>
+              <th>Users / MAU</th>
+              <th>Stage 1 · Company</th>
+              <th>Stage 2 · People</th>
+              <th>Stage 3 · Priority Score</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </section>
+
+      <div class="two-col">
+        <section class="card">
+          <h2>Slack Telemetry Feed (Per-Run Spend &amp; Grades)</h2>
+          <div id="slack"></div>
+        </section>
+
+        <section class="card">
+          <h2>Live Fit × Engagement Score Calculator</h2>
+          <div class="calc-grid">
+            <label>Category
+              <select id="c-cat">
+                <option>Software &amp; SaaS</option>
+                <option>Venture Capital &amp; Private Equity</option>
+                <option>Financial Services</option>
+                <option>Professional Services</option>
+                <option>Consumer &amp; Retail</option>
+                <option>Other</option>
+              </select>
+            </label>
+            <label>Headcount
+              <input id="c-hc" type="number" value="2500" />
+            </label>
+            <label>Total Funding (try <code>$737B</code> + HC <code>14</code>)
+              <input id="c-fund" type="text" value="$600M" />
+            </label>
+            <label>MAU (30d)
+              <input id="c-mau" type="number" value="24" />
+            </label>
+            <label>MAU (prev month)
+              <input id="c-prev" type="number" value="12" />
+            </label>
+            <label>Senior MAU / Power Senior
+              <div style="display:flex;gap:0.4rem;">
+                <input id="c-sen" type="number" value="6" title="Senior MAU" />
+                <input id="c-psen" type="number" value="2" title="Power Senior MAU" />
+              </div>
+            </label>
+          </div>
+          <div class="score-out" id="calc-out"></div>
+        </section>
+      </div>
+    </div>
+
+    <script>
+      async function api(path, body) {
+        const res = await fetch(path, body !== undefined
+          ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+          : undefined);
+        return res.json();
+      }
+
+      function render(data) {
+        document.getElementById("stats").innerHTML = `
+          <span>Ledger: <strong>${data.totals.companyLedgerRows}</strong> co · <strong>${data.totals.personLedgerRows}</strong> people · <strong>${data.totals.scoreSnapshots}</strong> scores</span>
+          <span>Parallel spend: <strong>$${data.totals.totalParallelSpendUsd.toFixed(2)}</strong></span>
+        `;
+
+        document.getElementById("rows").innerHTML = data.accounts.map((a) => {
+          const s1Cls = a.stage1Status.includes("CRM retry") ? "warn"
+            : a.stage1Status.startsWith("Enriched") ? "ok" : "muted";
+          const s2Cls = a.stage2Status.includes("enriched") ? "ok" : "muted";
+          const scoreHtml = a.score
+            ? `<span class="badge ${a.score.finalGrade === "A+" || a.score.finalGrade === "A" ? "ok" : "muted"}">${a.score.finalGrade} (${a.score.finalScore})</span>` +
+              ` <span style="color:var(--muted)">Fit ${a.score.fit.score} · Eng ${a.score.engagement.score}</span>` +
+              (a.score.fit.fundingCapped ? ` <span class="badge warn">🛡 Funding Capped</span>` : "")
+            : `<span style="color:var(--muted)">—</span>`;
+
+          const coMeta = a.company
+            ? `<div style="color:var(--muted);font-size:0.75rem">${a.company.headcount.toLocaleString()} emp · ${a.company.totalFunding} · ${a.company.category}</div>`
+            : "";
+
+          return `<tr>
+            <td><strong>${a.domain}</strong>${coMeta}</td>
+            <td>${a.userCount} / ${a.mau30d}</td>
+            <td><span class="badge ${s1Cls}">${a.stage1Status}</span></td>
+            <td><span class="badge ${s2Cls}">${a.stage2Status}</span></td>
+            <td>${scoreHtml}</td>
+          </tr>`;
+        }).join("");
+
+        const slack = document.getElementById("slack");
+        slack.innerHTML = data.slackFeed.length === 0
+          ? `<p style="color:var(--muted);font-size:0.82rem;margin:0">Click Stage 1 → Stage 2 → Stage 3 above to watch Slack spend &amp; grade alerts arrive.</p>`
+          : data.slackFeed.map((item) => `
+              <div class="slack-item">
+                <div class="slack-meta"><strong>${item.stage}</strong><span>${item.timestamp}</span></div>
+                <pre>${item.text}</pre>
+              </div>
+            `).join("");
+      }
+
+      async function updateCalc() {
+        const res = await api("/api/score", {
+          category: document.getElementById("c-cat").value,
+          headcount: Number(document.getElementById("c-hc").value),
+          funding: document.getElementById("c-fund").value,
+          mau30d: Number(document.getElementById("c-mau").value),
+          mauPreviousMonth: Number(document.getElementById("c-prev").value),
+          seniorMau30d: Number(document.getElementById("c-sen").value),
+          powerSeniorMau30d: Number(document.getElementById("c-psen").value),
+        });
+        document.getElementById("calc-out").innerHTML = `
+          <div>
+            <strong>Priority: ${res.finalGrade} (${res.finalScore})</strong>
+            <div style="color:var(--muted);font-size:0.76rem">Fit ${res.fit.grade} (${res.fit.score}) × 0.33 + Engagement ${res.engagement.grade} (${res.engagement.score}) × 0.67</div>
+          </div>
+          ${res.fit.fundingCapped ? `<span class="badge warn">🛡 Funding capped</span>` : `<span class="badge ok">Valid</span>`}
+        `;
+      }
+
+      document.getElementById("btn-s1").onclick = async () =>
+        render(await api("/api/run/companies", { simulateCrmFailure: document.getElementById("fail-crm").checked }));
+      document.getElementById("btn-s2").onclick = async () => render(await api("/api/run/people", {}));
+      document.getElementById("btn-s3").onclick = async () => render(await api("/api/run/score", {}));
+      document.getElementById("btn-reset").onclick = async () => render(await api("/api/reset", {}));
+
+      ["c-cat","c-hc","c-fund","c-mau","c-prev","c-sen","c-psen"].forEach((id) => {
+        document.getElementById(id).addEventListener("input", updateCalc);
+        document.getElementById(id).addEventListener("change", updateCalc);
+      });
+
+      api("/api/state").then(render);
+      updateCalc();
+    </script>
+  </body>
+</html>

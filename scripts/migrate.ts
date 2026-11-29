@@ -1,38 +1,37 @@
 /**
- * Applies `sql/<dialect>/001-enrichment-ledger.sql` to the configured warehouse.
+ * Applies all `sql/<dialect>/*.sql` migrations in lexical order.
  *
  * Usage:
  *   WAREHOUSE_DRIVER=postgres bun run migrate
  *   WAREHOUSE_DRIVER=redshift bun run migrate
  */
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getWarehouseClient, getWarehouseDialect } from "../src/warehouse";
 
 const dialect = getWarehouseDialect();
-const migrationPath = join(
-  process.cwd(),
-  "sql",
-  dialect,
-  "001-enrichment-ledger.sql"
-);
+const migrationsDir = join(process.cwd(), "sql", dialect);
+const files = readdirSync(migrationsDir)
+  .filter((f) => f.endsWith(".sql"))
+  .sort();
 
-const sql = readFileSync(migrationPath, "utf8");
 const client = getWarehouseClient();
 
-console.log(`Applying ${dialect} ledger migration from ${migrationPath}...`);
+console.log(`Applying ${files.length} ${dialect} migration(s) from ${migrationsDir}...`);
 try {
-  // Split statements cleanly for Redshift Data API (one statement per call)
-  const statements = sql
-    .split(/;\s*(?:\r?\n|$)/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0 && !s.startsWith("--"));
+  for (const file of files) {
+    const sql = readFileSync(join(migrationsDir, file), "utf8");
+    const statements = sql
+      .split(/;\s*(?:\r?\n|$)/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !s.startsWith("--"));
 
-  for (const statement of statements) {
-    await client.execute(statement, { name: `migrate-${dialect}-ledger` });
+    for (const statement of statements) {
+      await client.execute(statement, { name: `migrate-${dialect}-${file}` });
+    }
+    console.log(`  ✓ ${file} (${statements.length} statement(s))`);
   }
-  console.log(`Done: applied ${statements.length} statement(s) to ${dialect}.`);
 } finally {
   await client.close?.();
 }

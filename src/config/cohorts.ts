@@ -1,5 +1,6 @@
 import { personalEmailWhereClause } from "../domain/email-domains";
 import type { WarehouseDialect } from "../warehouse/types";
+import { SCORING_CONFIG } from "./scoring";
 
 export const ENRICHMENT_DEFAULTS = {
   /** Skip re-enriching entities enriched more recently than this many days. */
@@ -103,5 +104,74 @@ WHERE u.deleted_at IS NULL
   ${recencyClause}
 ORDER BY ce.headcount DESC, u.created_at DESC
 LIMIT ${limit};
+`.trim();
+}
+
+/**
+ * Stage 3 Cohort SQL: joins Stage 1 (`company_enrichment_current`), Stage 2
+ * (`person_enrichment_current` seniority), product usage, and the previous score
+ * (`company_scores_current`) so scoring runs straight off the warehouse ledger
+ * without waiting for any CRM-to-warehouse sync.
+ */
+export function buildScoringCohortSql(options: {
+  dialect: WarehouseDialect;
+  limit?: number;
+}): string {
+  const seniorList = SCORING_CONFIG.seniorityTitles.map((s) => `'${s}'`).join(", ");
+  const last30 =
+    options.dialect === "redshift"
+      ? "CURRENT_DATE - 30"
+      : "NOW() - INTERVAL '30 days'";
+  const last60 =
+    options.dialect === "redshift"
+      ? "CURRENT_DATE - 60"
+      : "NOW() - INTERVAL '60 days'";
+  const limitClause = options.limit ? `LIMIT ${Math.max(1, Math.trunc(options.limit))}` : "";
+
+  return `
+WITH user_activity AS (
+  SELECT
+    LOWER(SPLIT_PART(u.email, '@', 2)) AS domain,
+    u.id AS user_id,
+    CASE WHEN pe.seniority IN (${seniorList}) THEN TRUE ELSE FALSE END AS is_senior,
+    COUNT(CASE WHEN e.occurred_at >= ${last30} THEN 1 END) AS events_30d,
+    COUNT(CASE WHEN e.occurred_at >= ${last60} AND e.occurred_at < ${last30} THEN 1 END) AS events_prev_30d
+  FROM analytics.users u
+  LEFT JOIN gtm.person_enrichment_current pe ON pe.email = LOWER(u.email)
+  LEFT JOIN analytics.events e ON e.user_id = u.id AND e.occurred_at >= ${last60}
+  WHERE u.deleted_at IS NULL
+    AND ${personalEmailWhereClause("u.email")}
+  GROUP BY 1, 2, 3
+),
+domain_engagement AS (
+  SELECT
+    domain,
+    COUNT(DISTINCT CASE WHEN events_30d > 0 THEN user_id END) AS mau_30d,
+    COUNT(DISTINCT CASE WHEN events_prev_30d > 0 THEN user_id END) AS mau_previous_month,
+    COUNT(DISTINCT CASE WHEN is_senior AND events_30d > 0 THEN user_id END) AS senior_mau_30d,
+    COUNT(DISTINCT CASE WHEN is_senior AND events_30d >= 20 THEN user_id END) AS power_senior_mau_30d
+  FROM user_activity
+  GROUP BY domain
+)
+SELECT
+  ce.domain,
+  ce.category,
+  ce.headcount,
+  ce.total_funding,
+  COALESCE(de.mau_30d, 0) AS mau_30d,
+  COALESCE(de.mau_previous_month, 0) AS mau_previous_month,
+  COALESCE(de.senior_mau_30d, 0) AS senior_mau_30d,
+  COALESCE(de.power_senior_mau_30d, 0) AS power_senior_mau_30d,
+  cs.fit_score,
+  cs.fit_grade,
+  cs.engagement_score,
+  cs.engagement_grade,
+  cs.final_score,
+  cs.final_grade
+FROM gtm.company_enrichment_current ce
+LEFT JOIN domain_engagement de ON de.domain = ce.domain
+LEFT JOIN gtm.company_scores_current cs ON cs.domain = ce.domain
+ORDER BY COALESCE(de.mau_30d, 0) DESC, ce.domain ASC
+${limitClause};
 `.trim();
 }
