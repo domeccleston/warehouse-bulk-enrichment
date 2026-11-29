@@ -32,13 +32,9 @@ describe("SQL literal helpers", () => {
 });
 
 describe("migration SQL parser", () => {
-  test("strips leading -- comments without dropping CREATE SCHEMA or CREATE TABLE", () => {
+  test("strips -- comments without dropping leading DDL while preserving -- inside string literals", () => {
     const pg001 = readFileSync(
       join(process.cwd(), "sql", "postgres", "001-enrichment-ledger.sql"),
-      "utf8"
-    );
-    const pg002 = readFileSync(
-      join(process.cwd(), "sql", "postgres", "002-score-snapshots.sql"),
       "utf8"
     );
     const rs001 = readFileSync(
@@ -46,21 +42,16 @@ describe("migration SQL parser", () => {
       "utf8"
     );
 
-    const stmts1 = parseSqlStatements(pg001);
-    expect(stmts1[0]).toBe("CREATE SCHEMA IF NOT EXISTS gtm");
-    expect(stmts1.some((s) => s.startsWith("CREATE TABLE IF NOT EXISTS gtm.enrichment_events"))).toBe(true);
+    const stmts = parseSqlStatements(pg001);
+    expect(stmts[0]).toBe("CREATE SCHEMA IF NOT EXISTS gtm");
+    expect(stmts.some((s) => s.startsWith("CREATE TABLE IF NOT EXISTS gtm.enrichment_events"))).toBe(true);
+    expect(parseSqlStatements(rs001)[0]).toBe("CREATE SCHEMA IF NOT EXISTS gtm");
 
-    const stmts2 = parseSqlStatements(pg002);
-    expect(stmts2[0]).toContain("CREATE TABLE IF NOT EXISTS gtm.company_score_snapshots");
-
-    const rsStmts1 = parseSqlStatements(rs001);
-    expect(rsStmts1[0]).toBe("CREATE SCHEMA IF NOT EXISTS gtm");
-  });
-
-  test("preserves -- inside single-quoted string literals", () => {
-    const sql = `-- leading comment\nSELECT 'keep -- this; literal' AS note; -- trailing comment\nSELECT 1;`;
-    const stmts = parseSqlStatements(sql);
-    expect(stmts).toEqual(["SELECT 'keep -- this; literal' AS note", "SELECT 1"]);
+    expect(
+      parseSqlStatements(
+        `-- leading comment\nSELECT 'keep -- this; literal' AS note; -- trailing comment\nSELECT 1;`
+      )
+    ).toEqual(["SELECT 'keep -- this; literal' AS note", "SELECT 1"]);
   });
 });
 

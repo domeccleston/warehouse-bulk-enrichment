@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import type { AccountScore } from "../domain/scoring";
 import { getWarehouseClient } from "../warehouse";
 import {
+  chunkRedshiftUnionStatements,
   fitJsonForDialect,
-  REDSHIFT_MAX_SQL_BYTES,
   sqlJson,
   sqlNullableString,
   sqlString,
   sqlTimestamp,
+  toIsoTimestamp,
 } from "../warehouse/sql";
 import type { WarehouseClient, WarehouseDialect } from "../warehouse/types";
 import type { BatchSqlStatement } from "./events";
@@ -27,13 +28,34 @@ export interface ScoreBreakdownPayload {
 
 const POSTGRES_BATCH_SIZE = 100;
 
-export function scoreSnapshotEventId(
-  snapshotId: string,
-  domain: string
-): string {
-  return createHash("sha256")
-    .update(`score-snapshot:${snapshotId}:${domain.trim().toLowerCase()}`)
-    .digest("hex");
+/**
+ * Derives a deterministic SHA-256 `event_id` for a score snapshot.
+ *
+ * Includes the six persisted score fields (and optional `sourceRunId` for
+ * explicit `--force` / Trigger.dev reruns) so genuine same-day score updates
+ * and forced reruns append a new snapshot and re-trigger CRM projection, while
+ * identical duplicate runs remain idempotent.
+ */
+export function scoreSnapshotEventId(record: Pick<
+  ScoreSnapshotRecord,
+  "snapshotId" | "score" | "sourceRunId"
+>): string {
+  const s = record.score;
+  const parts = [
+    "score-snapshot",
+    record.snapshotId.trim(),
+    s.domain.trim().toLowerCase(),
+    String(s.fit.score),
+    s.fit.grade,
+    String(s.engagement.score),
+    s.engagement.grade,
+    String(s.finalScore),
+    s.finalGrade,
+  ];
+  if (record.sourceRunId) {
+    parts.push(record.sourceRunId.trim());
+  }
+  return createHash("sha256").update(parts.join(":")).digest("hex");
 }
 
 export function extractScoreBreakdown(score: AccountScore): ScoreBreakdownPayload {
@@ -44,75 +66,13 @@ export function extractScoreBreakdown(score: AccountScore): ScoreBreakdownPayloa
   };
 }
 
-function toIsoTimestamp(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
 function redshiftSelectRow(record: ScoreSnapshotRecord): string {
   const domain = record.score.domain.trim().toLowerCase();
-  const eventId = scoreSnapshotEventId(record.snapshotId, domain);
+  const eventId = scoreSnapshotEventId(record);
   const scoredAt = sqlTimestamp(record.scoredAt);
   const breakdown = sqlJson(extractScoreBreakdown(record.score), "redshift");
 
   return `SELECT ${sqlString(eventId)} AS event_id, ${sqlString(record.snapshotId)} AS snapshot_id, ${sqlString(domain)} AS domain, ${record.score.fit.score}::DECIMAL(5,1) AS fit_score, ${sqlString(record.score.fit.grade)} AS fit_grade, ${record.score.engagement.score}::DECIMAL(5,1) AS engagement_score, ${sqlString(record.score.engagement.grade)} AS engagement_grade, ${record.score.finalScore}::DECIMAL(5,1) AS final_score, ${sqlString(record.score.finalGrade)} AS final_grade, ${breakdown} AS score_breakdown, ${scoredAt} AS scored_at, ${sqlNullableString(record.sourceRunId)}::VARCHAR(256) AS source_run_id`;
-}
-
-export function buildScoreSnapshotUpsertSql(
-  record: ScoreSnapshotRecord,
-  dialect: WarehouseDialect
-): string {
-  const domain = record.score.domain.trim().toLowerCase();
-  const eventId = scoreSnapshotEventId(record.snapshotId, domain);
-  const scoredAt = sqlTimestamp(record.scoredAt);
-  const breakdown = sqlJson(extractScoreBreakdown(record.score), dialect);
-
-  if (dialect === "postgres") {
-    return `
-INSERT INTO gtm.company_score_snapshots (
-  event_id, snapshot_id, domain,
-  fit_score, fit_grade,
-  engagement_score, engagement_grade,
-  final_score, final_grade,
-  score_breakdown, scored_at, source_run_id
-) VALUES (
-  ${sqlString(eventId)},
-  ${sqlString(record.snapshotId)},
-  ${sqlString(domain)},
-  ${record.score.fit.score},
-  ${sqlString(record.score.fit.grade)},
-  ${record.score.engagement.score},
-  ${sqlString(record.score.engagement.grade)},
-  ${record.score.finalScore},
-  ${sqlString(record.score.finalGrade)},
-  ${breakdown},
-  ${scoredAt},
-  ${sqlNullableString(record.sourceRunId)}
-)
-ON CONFLICT (event_id) DO NOTHING;
-`.trim();
-  }
-
-  return `
-INSERT INTO gtm.company_score_snapshots (
-  event_id, snapshot_id, domain,
-  fit_score, fit_grade,
-  engagement_score, engagement_grade,
-  final_score, final_grade,
-  score_breakdown, scored_at, source_run_id
-)
-SELECT
-  source.event_id, source.snapshot_id, source.domain,
-  source.fit_score, source.fit_grade,
-  source.engagement_score, source.engagement_grade,
-  source.final_score, source.final_grade,
-  source.score_breakdown, source.scored_at, source.source_run_id
-FROM (
-  ${redshiftSelectRow(record)}
-) AS source
-WHERE NOT EXISTS (
-  SELECT 1 FROM gtm.company_score_snapshots existing WHERE existing.event_id = source.event_id
-);
-`.trim();
 }
 
 export function buildScoreSnapshotsBatchUpsert(
@@ -124,8 +84,7 @@ export function buildScoreSnapshotsBatchUpsert(
 
   const uniqueById = new Map<string, ScoreSnapshotRecord>();
   for (const record of records) {
-    const id = scoreSnapshotEventId(record.snapshotId, record.score.domain);
-    uniqueById.set(id, record);
+    uniqueById.set(scoreSnapshotEventId(record), record);
   }
   const deduped = [...uniqueById.values()];
 
@@ -140,13 +99,10 @@ export function buildScoreSnapshotsBatchUpsert(
 
       for (const record of slice) {
         const base = params.length;
-        const domain = record.score.domain.trim().toLowerCase();
-        const eventId = scoreSnapshotEventId(record.snapshotId, domain);
-
         params.push(
-          eventId,
+          scoreSnapshotEventId(record),
           record.snapshotId,
-          domain,
+          record.score.domain.trim().toLowerCase(),
           record.score.fit.score,
           record.score.fit.grade,
           record.score.engagement.score,
@@ -181,8 +137,8 @@ ON CONFLICT (event_id) DO NOTHING;
     return statements;
   }
 
-  const maxBytes = options.redshiftMaxSqlBytes ?? REDSHIFT_MAX_SQL_BYTES;
-  const header = `INSERT INTO gtm.company_score_snapshots (
+  return chunkRedshiftUnionStatements({
+    header: `INSERT INTO gtm.company_score_snapshots (
   event_id, snapshot_id, domain,
   fit_score, fit_grade,
   engagement_score, engagement_grade,
@@ -195,55 +151,21 @@ SELECT
   source.engagement_score, source.engagement_grade,
   source.final_score, source.final_grade,
   source.score_breakdown, source.scored_at, source.source_run_id
-FROM (\n`;
-  const footer = `\n) AS source
+FROM (\n`,
+    footer: `\n) AS source
 WHERE NOT EXISTS (
   SELECT 1 FROM gtm.company_score_snapshots existing WHERE existing.event_id = source.event_id
-);`;
-  const overheadBytes = Buffer.byteLength(header + footer, "utf8");
-  const separator = "\nUNION ALL\n";
-  const sepBytes = Buffer.byteLength(separator, "utf8");
-
-  const statements: BatchSqlStatement[] = [];
-  let currentRows: string[] = [];
-  let currentBytes = overheadBytes;
-
-  const flush = () => {
-    if (currentRows.length === 0) return;
-    statements.push({
-      sql: `${header}${currentRows.join(separator)}${footer}`,
-      rowCount: currentRows.length,
-    });
-    currentRows = [];
-    currentBytes = overheadBytes;
-  };
-
-  for (const record of deduped) {
-    const rowSql = redshiftSelectRow(record);
-    const rowBytes = Buffer.byteLength(rowSql, "utf8");
-    const projectedBytes =
-      currentRows.length === 0
-        ? overheadBytes + rowBytes
-        : currentBytes + sepBytes + rowBytes;
-
-    if (currentRows.length > 0 && projectedBytes > maxBytes) {
-      flush();
-    }
-    currentRows.push(rowSql);
-    currentBytes += (currentRows.length > 1 ? sepBytes : 0) + rowBytes;
-  }
-  flush();
-
-  return statements;
+);`,
+    rows: deduped.map(redshiftSelectRow),
+    maxBytes: options.redshiftMaxSqlBytes,
+  });
 }
 
 export async function recordScoreSnapshotsBatch(
   records: ScoreSnapshotRecord[],
   client: WarehouseClient = getWarehouseClient()
 ): Promise<{ written: number; skipped: number; eventIds: string[] }> {
-  const eventIds = records.map((r) =>
-    scoreSnapshotEventId(r.snapshotId, r.score.domain)
-  );
+  const eventIds = records.map((r) => scoreSnapshotEventId(r));
   if (records.length === 0) {
     return { written: 0, skipped: 0, eventIds };
   }
@@ -264,13 +186,4 @@ export async function recordScoreSnapshotsBatch(
   }
 
   return { written, skipped: 0, eventIds };
-}
-
-export async function recordScoreSnapshot(
-  record: ScoreSnapshotRecord,
-  client: WarehouseClient = getWarehouseClient()
-): Promise<{ eventId: string; status: "written" | "skipped" }> {
-  const eventId = scoreSnapshotEventId(record.snapshotId, record.score.domain);
-  const res = await recordScoreSnapshotsBatch([record], client);
-  return { eventId, status: res.written > 0 ? "written" : "skipped" };
 }

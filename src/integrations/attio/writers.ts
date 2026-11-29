@@ -20,6 +20,21 @@ function extractRecordId(response: AttioRecordResponse | null): string | null {
   return response?.data?.id?.record_id ?? null;
 }
 
+export function parseFullNameForAttio(fullName: string): {
+  first_name: string;
+  last_name: string;
+  full_name: string;
+} | null {
+  const cleaned = fullName.trim().replace(/\s+/g, " ");
+  if (!cleaned) return null;
+  const [first, ...rest] = cleaned.split(" ");
+  return {
+    first_name: first ?? cleaned,
+    last_name: rest.join(" "),
+    full_name: cleaned,
+  };
+}
+
 /**
  * Projects an enriched company from the warehouse ledger into Attio.
  *
@@ -32,8 +47,14 @@ function extractRecordId(response: AttioRecordResponse | null): string | null {
 export async function writeCompanyToAttio(
   company: EnrichedCompany
 ): Promise<AttioWriteOutcome> {
+  const primaryDomain = company.canonical_domain || company.domain;
+  const domainEntries =
+    primaryDomain !== company.domain
+      ? [{ domain: primaryDomain }, { domain: company.domain }]
+      : [{ domain: company.domain }];
+
   const values: Record<string, unknown> = {
-    domains: [{ domain: company.domain }],
+    domains: domainEntries,
   };
   if (company.canonical_domain && company.canonical_domain !== company.domain) {
     values.canonical_domain = [{ value: company.canonical_domain }];
@@ -66,17 +87,26 @@ export async function writeCompanyToAttio(
 /**
  * Projects an enriched person from the warehouse ledger into Attio.
  *
- * Projects standard (`email_addresses`, `job_title`, `linkedin`) and custom
- * (`department`, `seniority`, `city`, `country`, `tenure_months`,
+ * Skips `No data found` enrichments so empty shells are never created in CRM.
+ * Projects standard (`email_addresses`, `name`, `job_title`, `linkedin`) and
+ * custom (`department`, `seniority`, `city`, `country`, `tenure_months`,
  * `employment_type`) person attributes.
  */
 export async function writePersonToAttio(
   email: string,
   person: EnrichedPerson
 ): Promise<AttioWriteOutcome> {
+  if (person.employment_type === "No data found") {
+    return { status: "skipped", recordId: null };
+  }
+
   const values: Record<string, unknown> = {
     email_addresses: [{ email_address: email.trim().toLowerCase() }],
   };
+  const parsedName = person.full_name
+    ? parseFullNameForAttio(person.full_name)
+    : null;
+  if (parsedName) values.name = [parsedName];
   if (person.job_title) values.job_title = [{ value: person.job_title }];
   if (person.linkedin_url) values.linkedin = [{ value: person.linkedin_url }];
   if (person.department) values.department = [{ value: person.department }];

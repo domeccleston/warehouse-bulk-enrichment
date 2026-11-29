@@ -10,7 +10,6 @@ CREATE TABLE IF NOT EXISTS gtm.enrichment_events (
   dedupe_key         VARCHAR(512) NOT NULL,
   entity_type        VARCHAR(32) NOT NULL,
   entity_key         VARCHAR(512) NOT NULL,
-  crm_record_id      VARCHAR(128),
   provider           VARCHAR(64) NOT NULL,
   operation          VARCHAR(128) NOT NULL,
   requested_at       TIMESTAMPTZ,
@@ -41,7 +40,6 @@ SELECT
   event_id,
   entity_key AS domain,
   COALESCE(NULLIF(normalized_payload.canonical_domain::VARCHAR, ''), entity_key) AS canonical_domain,
-  crm_record_id,
   completed_at AS enriched_at,
   normalized_payload.name::VARCHAR AS name,
   CASE
@@ -82,8 +80,9 @@ WITH ranked AS (
 SELECT
   event_id,
   entity_key AS email,
-  crm_record_id,
+  outcome,
   completed_at AS enriched_at,
+  normalized_payload.full_name::VARCHAR AS full_name,
   normalized_payload.job_title::VARCHAR AS job_title,
   normalized_payload.department::VARCHAR AS department,
   normalized_payload.seniority::VARCHAR AS seniority,

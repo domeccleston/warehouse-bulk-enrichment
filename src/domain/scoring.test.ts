@@ -1,15 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildScoreSnapshotsBatchUpsert,
+  scoreSnapshotEventId,
+} from "../ledger/scores";
+import {
   hasScoreChanged,
   parseFundingUsd,
   scoreAccountPriority,
   scoreEngagement,
   scoreFit,
 } from "./scoring";
-import {
-  buildScoreSnapshotsBatchUpsert,
-  buildScoreSnapshotUpsertSql,
-} from "../ledger/scores";
 
 describe("funding parser", () => {
   test("parses human-readable funding suffixes, words, currencies, and approximations", () => {
@@ -102,30 +102,47 @@ describe("two-dimensional account scoring", () => {
     ).toBe(true);
   });
 
-  test("generates idempotent score snapshot SQL with score_breakdown for Postgres and Redshift", () => {
-    const score = scoreAccountPriority(
+  test("distinct same-day score updates and forced reruns get new event_ids while identical runs deduplicate", () => {
+    const initial = scoreAccountPriority(
       "acme.io",
       { category: "Software & SaaS", headcount: 300, fundingUsd: 0 },
       { mau30d: 10, mauPreviousMonth: 8, seniorMau30d: 2, powerSeniorMau30d: 0 }
     );
-    const pg = buildScoreSnapshotUpsertSql(
-      { snapshotId: "2026-11-29", score, scoredAt: "2026-11-29T06:00:00Z" },
-      "postgres"
+    const updated = scoreAccountPriority(
+      "acme.io",
+      { category: "Software & SaaS", headcount: 300, fundingUsd: 0 },
+      { mau30d: 25, mauPreviousMonth: 8, seniorMau30d: 8, powerSeniorMau30d: 3 }
     );
-    const rs = buildScoreSnapshotUpsertSql(
-      { snapshotId: "2026-11-29", score, scoredAt: "2026-11-29T06:00:00Z" },
-      "redshift"
-    );
-    expect(pg).toContain("ON CONFLICT (event_id) DO NOTHING");
-    expect(pg).toContain("score_breakdown");
-    expect(rs).toContain("WHERE NOT EXISTS");
-    expect(rs).toContain("JSON_PARSE(");
+
+    const id1 = scoreSnapshotEventId({ snapshotId: "2026-11-29", score: initial });
+    const id1Dup = scoreSnapshotEventId({ snapshotId: "2026-11-29", score: initial });
+    const idChanged = scoreSnapshotEventId({ snapshotId: "2026-11-29", score: updated });
+    const idForced = scoreSnapshotEventId({
+      snapshotId: "2026-11-29",
+      score: initial,
+      sourceRunId: "force_1700000000000",
+    });
+
+    expect(id1).toBe(id1Dup);
+    expect(idChanged).not.toBe(id1);
+    expect(idForced).not.toBe(id1);
 
     const pgBatch = buildScoreSnapshotsBatchUpsert(
-      [{ snapshotId: "2026-11-29", score, scoredAt: "2026-11-29T06:00:00Z" }],
+      [
+        { snapshotId: "2026-11-29", score: initial, scoredAt: "2026-11-29T06:00:00Z" },
+        { snapshotId: "2026-11-29", score: updated, scoredAt: "2026-11-29T12:00:00Z" },
+      ],
       "postgres"
     );
     expect(pgBatch).toHaveLength(1);
-    expect(pgBatch[0]!.params).toHaveLength(12);
+    expect(pgBatch[0]!.rowCount).toBe(2);
+    expect(pgBatch[0]!.sql).toContain("ON CONFLICT (event_id) DO NOTHING");
+
+    const rsBatch = buildScoreSnapshotsBatchUpsert(
+      [{ snapshotId: "2026-11-29", score: initial, scoredAt: "2026-11-29T06:00:00Z" }],
+      "redshift"
+    );
+    expect(rsBatch[0]!.sql).toContain("WHERE NOT EXISTS");
+    expect(rsBatch[0]!.sql).toContain("JSON_PARSE(");
   });
 });

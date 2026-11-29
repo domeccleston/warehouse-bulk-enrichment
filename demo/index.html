@@ -163,6 +163,14 @@
     </div>
 
     <script>
+      function esc(v) {
+        return String(v ?? "")
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;");
+      }
+
       async function api(path, body) {
         const res = await fetch(path, body !== undefined
           ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
@@ -181,20 +189,20 @@
             : a.stage1Status.startsWith("Enriched") ? "ok" : "muted";
           const s2Cls = a.stage2Status.includes("enriched") ? "ok" : "muted";
           const scoreHtml = a.score
-            ? `<span class="badge ${a.score.finalGrade === "A+" || a.score.finalGrade === "A" ? "ok" : "muted"}">${a.score.finalGrade} (${a.score.finalScore})</span>` +
+            ? `<span class="badge ${a.score.finalGrade === "A+" || a.score.finalGrade === "A" ? "ok" : "muted"}">${esc(a.score.finalGrade)} (${a.score.finalScore})</span>` +
               ` <span style="color:var(--muted)">Fit ${a.score.fit.score} · Eng ${a.score.engagement.score}</span>` +
               (a.score.fit.fundingCapped ? ` <span class="badge warn">🛡 Funding Capped</span>` : "")
             : `<span style="color:var(--muted)">—</span>`;
 
           const coMeta = a.company
-            ? `<div style="color:var(--muted);font-size:0.75rem">${a.company.headcount.toLocaleString()} emp · ${a.company.totalFunding} · ${a.company.category}</div>`
+            ? `<div style="color:var(--muted);font-size:0.75rem">${a.company.headcount.toLocaleString()} emp · ${esc(a.company.totalFunding)} · ${esc(a.company.category)}</div>`
             : "";
 
           return `<tr>
-            <td><strong>${a.domain}</strong>${coMeta}</td>
+            <td><strong>${esc(a.domain)}</strong>${coMeta}</td>
             <td>${a.userCount} / ${a.mau30d}</td>
-            <td><span class="badge ${s1Cls}">${a.stage1Status}</span></td>
-            <td><span class="badge ${s2Cls}">${a.stage2Status}</span></td>
+            <td><span class="badge ${s1Cls}">${esc(a.stage1Status)}</span></td>
+            <td><span class="badge ${s2Cls}">${esc(a.stage2Status)}</span></td>
             <td>${scoreHtml}</td>
           </tr>`;
         }).join("");
@@ -204,8 +212,8 @@
           ? `<p style="color:var(--muted);font-size:0.82rem;margin:0">Click Stage 1 → Stage 2 → Stage 3 above to watch Slack spend &amp; grade alerts arrive.</p>`
           : data.slackFeed.map((item) => `
               <div class="slack-item">
-                <div class="slack-meta"><strong>${item.stage}</strong><span>${item.timestamp}</span></div>
-                <pre>${item.text}</pre>
+                <div class="slack-meta"><strong>${esc(item.stage)}</strong><span>${esc(item.timestamp)}</span></div>
+                <pre>${esc(item.text)}</pre>
               </div>
             `).join("");
       }

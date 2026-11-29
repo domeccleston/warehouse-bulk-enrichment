@@ -1,7 +1,6 @@
 import { buildPeopleCohortSql, ENRICHMENT_DEFAULTS } from "../config/cohorts";
 import { calculateRunCost, formatEnrichmentSlackSummary } from "../domain/cost";
 import { companyHintFromDomain } from "../domain/email-domains";
-import { AsyncWriterPool } from "../integrations/attio/pool";
 import {
   writePersonToAttio,
   type AttioWriteOutcome,
@@ -23,8 +22,7 @@ import {
 import { postToSlack } from "../integrations/slack";
 import {
   fetchUnsyncedPeople,
-  recordCrmSyncResultsBatch,
-  type CrmSyncRecord,
+  projectBatchToCrm,
   type UnsyncedPersonRow,
 } from "../ledger/crm-sync";
 import {
@@ -33,6 +31,10 @@ import {
 } from "../ledger/events";
 import { getWarehouseClient } from "../warehouse";
 import type { WarehouseClient } from "../warehouse/types";
+import {
+  formatGroupFailureWarning,
+  type FailedParallelGroup,
+} from "./company-enrichment";
 
 export interface PeopleEnrichmentPayload {
   /** Max people to pull from the warehouse cohort queue. Ignored when `emails` is set. */
@@ -55,6 +57,7 @@ export interface PeopleEnrichmentDeps {
   warehouse?: WarehouseClient;
   writePerson?: (email: string, person: EnrichedPerson) => Promise<AttioWriteOutcome>;
   postSlack?: (text: string) => Promise<void>;
+  executeGroup?: typeof executeParallelGroup<PersonInput, EnrichedPerson>;
 }
 
 export async function runPeopleEnrichment(
@@ -70,8 +73,12 @@ export async function runPeopleEnrichment(
   const isDryRun = Boolean(payload?.dryRun);
   const isResumed = Boolean(payload?.taskgroupId);
   const isExplicit = (payload?.emails?.length ?? 0) > 0;
+  const crmEnabled = Boolean(
+    deps.writePerson || (isProd && process.env.ATTIO_API_KEY)
+  );
   const writePerson = deps.writePerson ?? writePersonToAttio;
   const notifySlack = deps.postSlack ?? postToSlack;
+  const runParallelGroup = deps.executeGroup ?? executeParallelGroup;
 
   const needsWarehouse = !isExplicit || isProd || Boolean(deps.warehouse);
   const warehouse = needsWarehouse
@@ -136,11 +143,32 @@ export async function runPeopleEnrichment(
   let submitted = 0;
   let completed = 0;
   let failed = 0;
+  let ledgerWritten = 0;
+  let ledgerSkipped = 0;
   const taskgroupIds: string[] = [];
-  const ledgerEvents: EnrichmentLedgerEvent[] = [];
-  const devProjectionCandidates: Array<{ email: string; person: EnrichedPerson }> = [];
+  const failedGroups: FailedParallelGroup[] = [];
+  const devProjectionCandidates: UnsyncedPersonRow[] = [];
 
-  // ── Phase A: Enrich via Parallel (or mock) and batch-write to warehouse ledger ──
+  const flushLedgerEvents = async (
+    events: EnrichmentLedgerEvent[],
+    candidates: Array<{ email: string; person: EnrichedPerson; eventIndex: number }>
+  ) => {
+    if (events.length === 0) return;
+    const stats = warehouse
+      ? await recordEnrichmentEventsBatch(events, warehouse)
+      : { written: 0, skipped: events.length, eventIds: [] as string[] };
+    ledgerWritten += stats.written;
+    ledgerSkipped += stats.skipped;
+    for (const item of candidates) {
+      devProjectionCandidates.push({
+        eventId: stats.eventIds[item.eventIndex] ?? `dev_${item.email}`,
+        email: item.email,
+        person: item.person,
+      });
+    }
+  };
+
+  // ── Phase A: Enrich via Parallel (or mock) and persist each completed group ──
   if (isResumed || people.length > 0) {
     type Event = ParallelTaskEvent<PersonInput, EnrichedPerson>;
 
@@ -148,22 +176,32 @@ export async function runPeopleEnrichment(
       const mockRunPrefix = `mock_pe_${Date.now()}`;
       submitted = people.length;
       completed = people.length;
+      const events: EnrichmentLedgerEvent[] = [];
+      const candidates: Array<{ email: string; person: EnrichedPerson; eventIndex: number }> = [];
       for (const personInput of people) {
-        const content = toEnrichedPerson(mockParallelPersonOutput(personInput.email));
-        devProjectionCandidates.push({ email: personInput.email, person: content });
-        ledgerEvents.push({
+        const content = toEnrichedPerson(
+          mockParallelPersonOutput(personInput.email),
+          personInput.full_name
+        );
+        const outcome =
+          content.employment_type === "No data found" ? "no_data" : "completed";
+        const eventIndex = events.length;
+        events.push({
           entityType: "person",
           entityKey: personInput.email,
           provider: "parallel",
           operation: "person_profile",
           completedAt: new Date(),
-          outcome:
-            content.employment_type === "No data found" ? "no_data" : "completed",
+          outcome,
           normalizedPayload: content,
           rawPayload: content,
           sourceRunId: `${mockRunPrefix}_${personInput.email}`,
         });
+        if (outcome === "completed") {
+          candidates.push({ email: personInput.email, person: content, eventIndex });
+        }
       }
+      await flushLedgerEvents(events, candidates);
     } else {
       if (!isResumed) {
         checkRunSpendBudget({
@@ -177,139 +215,146 @@ export async function runPeopleEnrichment(
         ? [[]]
         : chunkArray(people, ENRICHMENT_DEFAULTS.parallelGroups);
 
-      const groupResults = await Promise.all(
-        chunks.map((inputs, idx) =>
-          executeParallelGroup<PersonInput, EnrichedPerson>({
-            groupIndex: idx,
-            inputs,
-            inputSchema: PERSON_INPUT_SCHEMA,
-            outputSchema: PERSON_OUTPUT_SCHEMA,
-            processor,
-            existingTaskgroupId: isResumed ? payload!.taskgroupId : undefined,
-          })
-        )
+      const settled = await Promise.allSettled(
+        chunks.map(async (inputs, idx) => {
+          let createdTaskgroupId: string | undefined = isResumed
+            ? payload!.taskgroupId
+            : undefined;
+          try {
+            const group = await runParallelGroup({
+              groupIndex: idx,
+              inputs,
+              inputSchema: PERSON_INPUT_SCHEMA,
+              outputSchema: PERSON_OUTPUT_SCHEMA,
+              processor,
+              existingTaskgroupId: isResumed ? payload!.taskgroupId : undefined,
+              onTaskgroupCreated: (id) => {
+                createdTaskgroupId = id;
+                if (!taskgroupIds.includes(id)) taskgroupIds.push(id);
+              },
+            });
+
+            if (!taskgroupIds.includes(group.taskgroupId)) {
+              taskgroupIds.push(group.taskgroupId);
+            }
+            submitted += group.submitted;
+            completed += group.completed.length;
+            failed += group.failed.length;
+
+            const events: EnrichmentLedgerEvent[] = [];
+            const candidates: Array<{
+              email: string;
+              person: EnrichedPerson;
+              eventIndex: number;
+            }> = [];
+
+            for (const evt of group.completed as Event[]) {
+              const email = evt.input.input.email.trim().toLowerCase();
+              const raw = evt.output!.content;
+              const content = toEnrichedPerson(raw, evt.input.input.full_name);
+              const outcome =
+                content.employment_type === "No data found"
+                  ? "no_data"
+                  : "completed";
+              const eventIndex = events.length;
+              events.push({
+                entityType: "person",
+                entityKey: email,
+                provider: "parallel",
+                operation: "person_profile",
+                completedAt: new Date(),
+                outcome,
+                normalizedPayload: content,
+                rawPayload: raw,
+                sourceRunId: evt.run.run_id,
+              });
+              if (outcome === "completed") {
+                candidates.push({ email, person: content, eventIndex });
+              }
+            }
+
+            for (const failure of group.failed) {
+              const failedEmail = failure.input?.email?.trim().toLowerCase();
+              if (!failedEmail) continue;
+              events.push({
+                entityType: "person",
+                entityKey: failedEmail,
+                provider: "parallel",
+                operation: "person_profile",
+                completedAt: new Date(),
+                outcome: "failed",
+                normalizedPayload: null,
+                rawPayload: { error: failure.error },
+                sourceRunId: failure.runId,
+              });
+            }
+
+            await flushLedgerEvents(events, candidates);
+          } catch (err) {
+            failedGroups.push({
+              groupIndex: idx,
+              taskgroupId: createdTaskgroupId,
+              error: (err as Error).message,
+            });
+            throw err;
+          }
+        })
       );
 
-      for (const group of groupResults) {
-        taskgroupIds.push(group.taskgroupId);
-        submitted += group.submitted;
-        completed += group.completed.length;
-        failed += group.failed.length;
-
-        for (const evt of group.completed as Event[]) {
-          const email = evt.input.input.email.trim().toLowerCase();
-          const raw = evt.output!.content;
-          const content = toEnrichedPerson(raw);
-          devProjectionCandidates.push({ email, person: content });
-          ledgerEvents.push({
-            entityType: "person",
-            entityKey: email,
-            provider: "parallel",
-            operation: "person_profile",
-            completedAt: new Date(),
-            outcome:
-              content.employment_type === "No data found" ? "no_data" : "completed",
-            normalizedPayload: content,
-            rawPayload: raw,
-            sourceRunId: evt.run.run_id,
-          });
-        }
-
-        for (const failure of group.failed) {
-          const failedEmail = failure.input?.email?.trim().toLowerCase();
-          if (!failedEmail) continue;
-          ledgerEvents.push({
-            entityType: "person",
-            entityKey: failedEmail,
-            provider: "parallel",
-            operation: "person_profile",
-            completedAt: new Date(),
-            outcome: "failed",
-            normalizedPayload: null,
-            rawPayload: { error: failure.error },
-            sourceRunId: failure.runId,
-          });
-        }
+      if (settled.length > 0 && failedGroups.length === settled.length) {
+        const details = failedGroups.map(formatGroupFailureWarning).join("; ");
+        throw new Error(`All Parallel people enrichment groups failed: ${details}`);
       }
     }
   }
 
-  const ledgerStats = warehouse
-    ? await recordEnrichmentEventsBatch(ledgerEvents, warehouse)
-    : { written: 0, skipped: ledgerEvents.length, eventIds: [] };
-
   // ── Phase B: Decoupled CRM projection pass from warehouse ledger ──────────────
-  const unsyncedRows: UnsyncedPersonRow[] =
-    warehouse && isProd
-      ? await fetchUnsyncedPeople(warehouse, {
-          limit: payload?.fetchLimit ?? Math.max(defaultLimit, 1_000),
-        })
-      : devProjectionCandidates.map((item, idx) => ({
-          eventId: ledgerStats.eventIds[idx] ?? `dev_${item.email}`,
-          email: item.email,
-          person: item.person,
-        }));
+  let unsyncedRows: UnsyncedPersonRow[] = [];
+  if (crmEnabled) {
+    unsyncedRows =
+      warehouse && isProd
+        ? await fetchUnsyncedPeople(warehouse, {
+            limit: payload?.fetchLimit ?? Math.max(defaultLimit, 1_000),
+          })
+        : devProjectionCandidates;
+  } else if (completed > 0) {
+    console.log(
+      `[attio:skip] CRM projection disabled (${isProd ? "ATTIO_API_KEY not set — warehouse-only mode" : `ENVIRONMENT=${process.env.ENVIRONMENT ?? "unset"}`})`
+    );
+  }
 
-  if (submitted === 0 && unsyncedRows.length === 0) {
+  if (submitted === 0 && unsyncedRows.length === 0 && failedGroups.length === 0) {
     await notifySlack(
-      "ℹ️ *People enrichment* — cohort is empty and all ledger rows are synced to CRM."
+      crmEnabled
+        ? "ℹ️ *People enrichment* — cohort is empty and all ledger rows are synced to CRM."
+        : "ℹ️ *People enrichment* — cohort is empty (warehouse-only mode)."
     );
     return {
       submitted: 0,
       completed: 0,
       failed: 0,
       taskgroupIds,
-      ledgerStats: { written: ledgerStats.written, skipped: ledgerStats.skipped },
+      failedGroups,
+      ledgerStats: { written: ledgerWritten, skipped: ledgerSkipped },
       crm: { ok: 0, skipped: 0, failed: 0, replayedFromLedger: 0 },
     };
   }
 
-  const syncRecords: CrmSyncRecord[] = [];
-  const pool = new AsyncWriterPool<UnsyncedPersonRow>(
-    ENRICHMENT_DEFAULTS.crmConcurrency,
-    async (row) => {
-      try {
-        const res = await writePerson(row.email, row.person);
-        if (res.status === "written") {
-          syncRecords.push({
-            entityType: "person",
-            entityKey: row.email,
-            targetCrm: "attio",
-            sourceEventId: row.eventId,
-            status: "synced",
-            crmRecordId: res.recordId,
-            lastError: null,
-            syncedAt: new Date(),
-          });
-        }
-        return res.status;
-      } catch (err) {
-        syncRecords.push({
-          entityType: "person",
-          entityKey: row.email,
-          targetCrm: "attio",
-          sourceEventId: row.eventId,
-          status: "failed",
-          lastError: (err as Error).message,
-          syncedAt: null,
-        });
-        throw err;
-      }
-    },
-    (row) => row.email,
-    1
-  );
-
-  pool.enqueue(unsyncedRows);
-  pool.close();
-  await pool.drain();
-
-  if (warehouse && syncRecords.length > 0) {
-    await recordCrmSyncResultsBatch(syncRecords, warehouse);
-  }
+  const crmResult = crmEnabled
+    ? await projectBatchToCrm({
+        entityType: "person",
+        rows: unsyncedRows,
+        warehouse,
+        getKey: (row) => row.email,
+        getEventId: (row) => row.eventId,
+        write: (row) => writePerson(row.email, row.person),
+      })
+    : { ok: 0, skipped: 0, failed: 0 };
 
   const wallSeconds = Math.max(1, Math.round((Date.now() - startedAt) / 1_000));
-  const replayedFromLedger = Math.max(0, unsyncedRows.length - completed);
+  const replayedFromLedger = crmEnabled
+    ? Math.max(0, unsyncedRows.length - completed)
+    : 0;
   const minHeadcount =
     payload?.minHeadcount ?? ENRICHMENT_DEFAULTS.minCompanyHeadcountForPeople;
 
@@ -333,15 +378,11 @@ export async function runPeopleEnrichment(
       failed,
       wallSeconds,
       processor,
-      crm: {
-        ok: pool.ok,
-        skipped: pool.skipped,
-        failed: pool.failed,
-        firstError: pool.errors[0]
-          ? `${pool.errors[0].id} — ${pool.errors[0].error}`
-          : undefined,
-      },
-      ledger: { written: ledgerStats.written, skipped: ledgerStats.skipped },
+      isMock,
+      crmEnabled,
+      crm: crmResult,
+      ledger: { written: ledgerWritten, skipped: ledgerSkipped },
+      warnings: failedGroups.map(formatGroupFailureWarning),
     })
   );
 
@@ -350,11 +391,12 @@ export async function runPeopleEnrichment(
     completed,
     failed,
     taskgroupIds,
-    ledgerStats: { written: ledgerStats.written, skipped: ledgerStats.skipped },
+    failedGroups,
+    ledgerStats: { written: ledgerWritten, skipped: ledgerSkipped },
     crm: {
-      ok: pool.ok,
-      skipped: pool.skipped,
-      failed: pool.failed,
+      ok: crmResult.ok,
+      skipped: crmResult.skipped,
+      failed: crmResult.failed,
       replayedFromLedger,
     },
   };

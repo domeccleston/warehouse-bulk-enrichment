@@ -18,9 +18,12 @@ export function sqlNullableString(value?: string | null, maxLength?: number): st
   return sqlString(bounded);
 }
 
+export function toIsoTimestamp(value: Date | string): string {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
 export function sqlTimestamp(value: Date | string): string {
-  const iso = value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-  return `${sqlString(iso)}::TIMESTAMPTZ`;
+  return `${sqlString(toIsoTimestamp(value))}::TIMESTAMPTZ`;
 }
 
 /**
@@ -61,4 +64,52 @@ export function sqlJson(
   return dialect === "redshift"
     ? `JSON_PARSE(${literal})`
     : `${literal}::JSONB`;
+}
+
+/**
+ * Packs Redshift `SELECT ... UNION ALL ...` row expressions into sequential
+ * statements whose UTF-8 byte length stays below `maxBytes` (default 85 KB,
+ * safely under the Redshift Data API 100 KB statement limit).
+ */
+export function chunkRedshiftUnionStatements(options: {
+  header: string;
+  footer: string;
+  rows: string[];
+  maxBytes?: number;
+}): Array<{ sql: string; rowCount: number }> {
+  const maxBytes = options.maxBytes ?? REDSHIFT_MAX_SQL_BYTES;
+  const overheadBytes = Buffer.byteLength(options.header + options.footer, "utf8");
+  const separator = "\nUNION ALL\n";
+  const sepBytes = Buffer.byteLength(separator, "utf8");
+
+  const statements: Array<{ sql: string; rowCount: number }> = [];
+  let currentRows: string[] = [];
+  let currentBytes = overheadBytes;
+
+  const flush = () => {
+    if (currentRows.length === 0) return;
+    statements.push({
+      sql: `${options.header}${currentRows.join(separator)}${options.footer}`,
+      rowCount: currentRows.length,
+    });
+    currentRows = [];
+    currentBytes = overheadBytes;
+  };
+
+  for (const rowSql of options.rows) {
+    const rowBytes = Buffer.byteLength(rowSql, "utf8");
+    const projectedBytes =
+      currentRows.length === 0
+        ? overheadBytes + rowBytes
+        : currentBytes + sepBytes + rowBytes;
+
+    if (currentRows.length > 0 && projectedBytes > maxBytes) {
+      flush();
+    }
+    currentRows.push(rowSql);
+    currentBytes += (currentRows.length > 1 ? sepBytes : 0) + rowBytes;
+  }
+  flush();
+
+  return statements;
 }

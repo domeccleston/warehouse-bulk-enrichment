@@ -1,19 +1,26 @@
 import { createHash } from "node:crypto";
+import { ENRICHMENT_DEFAULTS } from "../config/cohorts";
 import type { AccountScore, ScoreGrade } from "../domain/scoring";
+import { AttioHttpError } from "../integrations/attio/client";
+import { AsyncWriterPool } from "../integrations/attio/pool";
+import type { AttioWriteOutcome } from "../integrations/attio/writers";
 import type { EnrichedCompany } from "../integrations/parallel/company";
 import type { EnrichedPerson } from "../integrations/parallel/people";
 import { getWarehouseClient } from "../warehouse";
 import {
-  REDSHIFT_MAX_SQL_BYTES,
+  chunkRedshiftUnionStatements,
   sqlNullableString,
   sqlString,
   sqlTimestamp,
+  toIsoTimestamp,
 } from "../warehouse/sql";
 import type { WarehouseClient, WarehouseDialect } from "../warehouse/types";
 import type { BatchSqlStatement } from "./events";
 
 export type CrmSyncEntityType = "company" | "person" | "score";
-export type CrmSyncStatus = "synced" | "failed";
+export type CrmSyncStatus = "synced" | "failed" | "failed_permanent";
+
+export const MAX_CRM_SYNC_ATTEMPTS = 5;
 
 export interface CrmSyncRecord {
   entityType: CrmSyncEntityType;
@@ -43,8 +50,31 @@ export interface UnsyncedScoreRow {
   score: AccountScore;
 }
 
+export interface CrmProjectionSummary {
+  ok: number;
+  skipped: number;
+  failed: number;
+  firstError?: string;
+}
+
 const POSTGRES_BATCH_SIZE = 100;
 const MAX_ERROR_LENGTH = 1_900;
+
+/**
+ * Classifies CRM write failures: HTTP 4xx (excluding 408 Request Timeout and
+ * 429 Too Many Requests) are permanent schema/validation errors that should
+ * dead-letter immediately instead of retrying on every daily run.
+ */
+export function isPermanentCrmError(err: unknown): boolean {
+  let status: number | null = null;
+  if (err instanceof AttioHttpError) {
+    status = err.status;
+  } else if (err instanceof Error) {
+    const match = err.message.match(/\((\d{3})\)|\bHTTP\s+(\d{3})\b/i);
+    if (match) status = Number(match[1] ?? match[2]);
+  }
+  return status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
 
 export function crmSyncKey(
   targetCrm: string,
@@ -62,11 +92,6 @@ export function crmSyncKey(
       ].join(":")
     )
     .digest("hex");
-}
-
-function toIsoOrNull(value?: Date | string | null): string | null {
-  if (!value) return null;
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
 
 function redshiftSelectRow(rec: CrmSyncRecord): string {
@@ -119,7 +144,7 @@ export function buildCrmSyncBatchUpsert(
           rec.status,
           rec.crmRecordId ?? null,
           rec.lastError ? rec.lastError.slice(0, MAX_ERROR_LENGTH) : null,
-          toIsoOrNull(rec.syncedAt)
+          rec.syncedAt ? toIsoTimestamp(rec.syncedAt) : null
         );
 
         rowPlaceholders.push(
@@ -148,10 +173,9 @@ ON CONFLICT (sync_key) DO UPDATE SET
     return statements;
   }
 
-  // Redshift: chunked sequential MERGE statements sized below 85 KB
-  const maxBytes = options.redshiftMaxSqlBytes ?? REDSHIFT_MAX_SQL_BYTES;
-  const header = `MERGE INTO gtm.crm_sync_state\nUSING (\n`;
-  const footer = `\n) AS source
+  return chunkRedshiftUnionStatements({
+    header: `MERGE INTO gtm.crm_sync_state\nUSING (\n`,
+    footer: `\n) AS source
 ON gtm.crm_sync_state.sync_key = source.sync_key
 WHEN MATCHED THEN UPDATE SET
   status = source.status,
@@ -167,41 +191,10 @@ WHEN NOT MATCHED THEN INSERT (
   source.sync_key, source.entity_type, source.entity_key, source.target_crm,
   source.source_event_id, source.status, source.crm_record_id, 1,
   source.last_error, source.synced_at, GETDATE()
-);`;
-  const overheadBytes = Buffer.byteLength(header + footer, "utf8");
-  const separator = "\nUNION ALL\n";
-  const sepBytes = Buffer.byteLength(separator, "utf8");
-
-  const statements: BatchSqlStatement[] = [];
-  let currentRows: string[] = [];
-  let currentBytes = overheadBytes;
-
-  const flush = () => {
-    if (currentRows.length === 0) return;
-    statements.push({
-      sql: `${header}${currentRows.join(separator)}${footer}`,
-      rowCount: currentRows.length,
-    });
-    currentRows = [];
-    currentBytes = overheadBytes;
-  };
-
-  for (const rec of deduped) {
-    const rowSql = redshiftSelectRow(rec);
-    const rowBytes = Buffer.byteLength(rowSql, "utf8");
-    const projectedBytes =
-      currentRows.length === 0
-        ? overheadBytes + rowBytes
-        : currentBytes + sepBytes + rowBytes;
-    if (currentRows.length > 0 && projectedBytes > maxBytes) {
-      flush();
-    }
-    currentRows.push(rowSql);
-    currentBytes += (currentRows.length > 1 ? sepBytes : 0) + rowBytes;
-  }
-  flush();
-
-  return statements;
+);`,
+    rows: deduped.map(redshiftSelectRow),
+    maxBytes: options.redshiftMaxSqlBytes,
+  });
 }
 
 export async function recordCrmSyncResultsBatch(
@@ -227,15 +220,96 @@ export async function recordCrmSyncResultsBatch(
 }
 
 /**
+ * Shared Phase B projection runner: projects rows through a bounded-concurrency
+ * `AsyncWriterPool` and batch-records `synced`, retryable `failed`, or
+ * dead-lettered `failed_permanent` outcomes in `gtm.crm_sync_state`.
+ */
+export async function projectBatchToCrm<TRow>(options: {
+  entityType: CrmSyncEntityType;
+  targetCrm?: string;
+  rows: TRow[];
+  warehouse: WarehouseClient | null;
+  getKey: (row: TRow) => string;
+  getEventId: (row: TRow) => string;
+  write: (row: TRow) => Promise<AttioWriteOutcome>;
+}): Promise<CrmProjectionSummary> {
+  if (options.rows.length === 0) {
+    return { ok: 0, skipped: 0, failed: 0 };
+  }
+
+  const targetCrm = options.targetCrm ?? "attio";
+  const syncRecords: CrmSyncRecord[] = [];
+  const pool = new AsyncWriterPool<TRow>(
+    ENRICHMENT_DEFAULTS.crmConcurrency,
+    async (row) => {
+      const entityKey = options.getKey(row);
+      const sourceEventId = options.getEventId(row);
+      try {
+        const res = await options.write(row);
+        if (res.status === "written") {
+          syncRecords.push({
+            entityType: options.entityType,
+            entityKey,
+            targetCrm,
+            sourceEventId,
+            status: "synced",
+            crmRecordId: res.recordId,
+            lastError: null,
+            syncedAt: new Date(),
+          });
+        }
+        return res.status;
+      } catch (err) {
+        syncRecords.push({
+          entityType: options.entityType,
+          entityKey,
+          targetCrm,
+          sourceEventId,
+          status: isPermanentCrmError(err) ? "failed_permanent" : "failed",
+          lastError: (err as Error).message,
+          syncedAt: null,
+        });
+        throw err;
+      }
+    },
+    options.getKey,
+    1 // Single retry layer (attioFetch already handles HTTP 429/5xx retries)
+  );
+
+  pool.enqueue(options.rows);
+  pool.close();
+  await pool.drain();
+
+  if (options.warehouse && syncRecords.length > 0) {
+    await recordCrmSyncResultsBatch(syncRecords, options.warehouse);
+  }
+
+  return {
+    ok: pool.ok,
+    skipped: pool.skipped,
+    failed: pool.failed,
+    firstError: pool.errors[0]
+      ? `${pool.errors[0].id} — ${pool.errors[0].error}`
+      : undefined,
+  };
+}
+
+function unsyncedFilterClause(maxAttempts: number): string {
+  return `(cs.status IS NULL OR (cs.status = 'failed' AND COALESCE(cs.attempts, 0) < ${maxAttempts}))`;
+}
+
+/**
  * Fetches companies from `gtm.company_enrichment_current` whose latest ledger
- * `event_id` does not yet have a `synced` row in `gtm.crm_sync_state`.
+ * `event_id` is unsynced and eligible for retry (below `maxAttempts` and not
+ * permanently dead-lettered).
  */
 export async function fetchUnsyncedCompanies(
   client: WarehouseClient = getWarehouseClient(),
-  options: { targetCrm?: string; limit?: number } = {}
+  options: { targetCrm?: string; limit?: number; maxAttempts?: number } = {}
 ): Promise<UnsyncedCompanyRow[]> {
   const target = (options.targetCrm ?? "attio").trim().toLowerCase();
   const limit = Math.min(5_000, Math.max(1, Math.trunc(options.limit ?? 1_000)));
+  const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? MAX_CRM_SYNC_ATTEMPTS));
 
   const rows = await client.query<{
     event_id: string;
@@ -277,7 +351,7 @@ LEFT JOIN gtm.crm_sync_state cs
  AND cs.entity_type = 'company'
  AND cs.entity_key = ce.domain
  AND cs.source_event_id = ce.event_id
-WHERE cs.status IS NULL OR cs.status != 'synced'
+WHERE ${unsyncedFilterClause(maxAttempts)}
 ORDER BY ce.enriched_at DESC, ce.domain ASC
 LIMIT ${limit};
 `.trim(),
@@ -306,19 +380,21 @@ LIMIT ${limit};
 }
 
 /**
- * Fetches people from `gtm.person_enrichment_current` whose latest ledger
- * `event_id` does not yet have a `synced` row in `gtm.crm_sync_state`.
+ * Fetches people from `gtm.person_enrichment_current` with `outcome = 'completed'`
+ * (excluding `no_data` shells) whose latest `event_id` is eligible for CRM sync.
  */
 export async function fetchUnsyncedPeople(
   client: WarehouseClient = getWarehouseClient(),
-  options: { targetCrm?: string; limit?: number } = {}
+  options: { targetCrm?: string; limit?: number; maxAttempts?: number } = {}
 ): Promise<UnsyncedPersonRow[]> {
   const target = (options.targetCrm ?? "attio").trim().toLowerCase();
   const limit = Math.min(5_000, Math.max(1, Math.trunc(options.limit ?? 1_000)));
+  const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? MAX_CRM_SYNC_ATTEMPTS));
 
   const rows = await client.query<{
     event_id: string;
     email: string;
+    full_name: string | null;
     job_title: string | null;
     department: string | null;
     seniority: string | null;
@@ -332,6 +408,7 @@ export async function fetchUnsyncedPeople(
 SELECT
   pe.event_id,
   pe.email,
+  pe.full_name,
   pe.job_title,
   pe.department,
   pe.seniority,
@@ -346,7 +423,9 @@ LEFT JOIN gtm.crm_sync_state cs
  AND cs.entity_type = 'person'
  AND cs.entity_key = pe.email
  AND cs.source_event_id = pe.event_id
-WHERE cs.status IS NULL OR cs.status != 'synced'
+WHERE pe.outcome = 'completed'
+  AND COALESCE(pe.employment_type, '') != 'No data found'
+  AND ${unsyncedFilterClause(maxAttempts)}
 ORDER BY pe.enriched_at DESC, pe.email ASC
 LIMIT ${limit};
 `.trim(),
@@ -357,6 +436,7 @@ LIMIT ${limit};
     eventId: r.event_id,
     email: r.email.trim().toLowerCase(),
     person: {
+      ...(r.full_name?.trim() ? { full_name: r.full_name.trim() } : {}),
       job_title: r.job_title ?? "",
       department: r.department ?? "Unknown",
       seniority: r.seniority ?? "Unknown",
@@ -372,14 +452,15 @@ LIMIT ${limit};
 
 /**
  * Fetches latest account scores from `gtm.company_scores_current` whose latest
- * `event_id` does not yet have a `synced` row in `gtm.crm_sync_state`.
+ * `event_id` is eligible for CRM sync.
  */
 export async function fetchUnsyncedScores(
   client: WarehouseClient = getWarehouseClient(),
-  options: { targetCrm?: string; limit?: number } = {}
+  options: { targetCrm?: string; limit?: number; maxAttempts?: number } = {}
 ): Promise<UnsyncedScoreRow[]> {
   const target = (options.targetCrm ?? "attio").trim().toLowerCase();
   const limit = Math.min(5_000, Math.max(1, Math.trunc(options.limit ?? 5_000)));
+  const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? MAX_CRM_SYNC_ATTEMPTS));
 
   const rows = await client.query<{
     event_id: string;
@@ -411,7 +492,7 @@ LEFT JOIN gtm.crm_sync_state cs
  AND cs.entity_type = 'score'
  AND cs.entity_key = sc.domain
  AND cs.source_event_id = sc.event_id
-WHERE cs.status IS NULL OR cs.status != 'synced'
+WHERE ${unsyncedFilterClause(maxAttempts)}
 ORDER BY sc.scored_at DESC, sc.domain ASC
 LIMIT ${limit};
 `.trim(),

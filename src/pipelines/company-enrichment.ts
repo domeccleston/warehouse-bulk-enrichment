@@ -1,6 +1,6 @@
 import { buildCompanyCohortSql, ENRICHMENT_DEFAULTS } from "../config/cohorts";
 import { calculateRunCost, formatEnrichmentSlackSummary } from "../domain/cost";
-import { AsyncWriterPool } from "../integrations/attio/pool";
+import { VALID_DOMAIN_REGEX } from "../domain/email-domains";
 import {
   writeCompanyToAttio,
   type AttioWriteOutcome,
@@ -23,8 +23,7 @@ import {
 import { postToSlack } from "../integrations/slack";
 import {
   fetchUnsyncedCompanies,
-  recordCrmSyncResultsBatch,
-  type CrmSyncRecord,
+  projectBatchToCrm,
   type UnsyncedCompanyRow,
 } from "../ledger/crm-sync";
 import {
@@ -49,14 +48,25 @@ export interface CompanyEnrichmentPayload {
   maxSpendUsd?: number | null;
 }
 
+export interface FailedParallelGroup {
+  groupIndex: number;
+  taskgroupId?: string;
+  error: string;
+}
+
 export interface CompanyEnrichmentDeps {
   warehouse?: WarehouseClient;
   writeCompany?: (company: EnrichedCompany) => Promise<AttioWriteOutcome>;
   postSlack?: (text: string) => Promise<void>;
+  executeGroup?: typeof executeParallelGroup<CompanyInput, ParallelCompanyOutput>;
 }
 
-const DOMAIN_REGEX =
-  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+export function formatGroupFailureWarning(failure: FailedParallelGroup): string {
+  const resume = failure.taskgroupId
+    ? ` — resume with --taskgroup-id ${failure.taskgroupId}`
+    : "";
+  return `Parallel group ${failure.groupIndex} failed (${failure.error})${resume}`;
+}
 
 export async function runCompanyEnrichment(
   payload?: CompanyEnrichmentPayload,
@@ -71,8 +81,12 @@ export async function runCompanyEnrichment(
   const isDryRun = Boolean(payload?.dryRun);
   const isResumed = Boolean(payload?.taskgroupId);
   const isExplicit = (payload?.domains?.length ?? 0) > 0;
+  const crmEnabled = Boolean(
+    deps.writeCompany || (isProd && process.env.ATTIO_API_KEY)
+  );
   const writeCompany = deps.writeCompany ?? writeCompanyToAttio;
   const notifySlack = deps.postSlack ?? postToSlack;
+  const runParallelGroup = deps.executeGroup ?? executeParallelGroup;
 
   // Defer warehouse initialization when running explicit --domains in dev/dry-run/mock mode
   const needsWarehouse = !isExplicit || isProd || Boolean(deps.warehouse);
@@ -87,7 +101,7 @@ export async function runCompanyEnrichment(
           ...new Set(
             payload!.domains!
               .map((d) => d.trim().toLowerCase())
-              .filter((d) => DOMAIN_REGEX.test(d))
+              .filter((d) => VALID_DOMAIN_REGEX.test(d))
           ),
         ]
       : (
@@ -124,11 +138,31 @@ export async function runCompanyEnrichment(
   let submitted = 0;
   let completed = 0;
   let failed = 0;
+  let ledgerWritten = 0;
+  let ledgerSkipped = 0;
   const taskgroupIds: string[] = [];
-  const ledgerEvents: EnrichmentLedgerEvent[] = [];
-  const devProjectionCandidates: EnrichedCompany[] = [];
+  const failedGroups: FailedParallelGroup[] = [];
+  const devProjectionCandidates: Array<{ eventId: string; company: EnrichedCompany }> = [];
 
-  // ── Phase A: Enrich via Parallel (or mock) and batch-write to warehouse ledger ──
+  const flushLedgerEvents = async (
+    events: EnrichmentLedgerEvent[],
+    companies: EnrichedCompany[]
+  ) => {
+    if (events.length === 0) return;
+    const stats = warehouse
+      ? await recordEnrichmentEventsBatch(events, warehouse)
+      : { written: 0, skipped: events.length, eventIds: [] as string[] };
+    ledgerWritten += stats.written;
+    ledgerSkipped += stats.skipped;
+    companies.forEach((company, idx) => {
+      devProjectionCandidates.push({
+        eventId: stats.eventIds[idx] ?? `dev_${company.domain}`,
+        company,
+      });
+    });
+  };
+
+  // ── Phase A: Enrich via Parallel (or mock) and persist each completed group ──
   if (isResumed || domains.length > 0) {
     type Event = ParallelTaskEvent<CompanyInput, ParallelCompanyOutput>;
 
@@ -136,11 +170,13 @@ export async function runCompanyEnrichment(
       const mockRunPrefix = `mock_co_${Date.now()}`;
       submitted = domains.length;
       completed = domains.length;
+      const events: EnrichmentLedgerEvent[] = [];
+      const companies: EnrichedCompany[] = [];
       for (const domain of domains) {
         const raw = mockParallelCompanyOutput(domain);
         const company = toEnrichedCompany(domain, raw);
-        devProjectionCandidates.push(company);
-        ledgerEvents.push({
+        companies.push(company);
+        events.push({
           entityType: "company",
           entityKey: domain,
           provider: "parallel",
@@ -152,6 +188,7 @@ export async function runCompanyEnrichment(
           sourceRunId: `${mockRunPrefix}_${domain}`,
         });
       }
+      await flushLedgerEvents(events, companies);
     } else {
       if (!isResumed) {
         checkRunSpendBudget({
@@ -168,141 +205,140 @@ export async function runCompanyEnrichment(
             ENRICHMENT_DEFAULTS.parallelGroups
           );
 
-      const groupResults = await Promise.all(
-        chunks.map((inputs, idx) =>
-          executeParallelGroup<CompanyInput, ParallelCompanyOutput>({
-            groupIndex: idx,
-            inputs,
-            inputSchema: COMPANY_INPUT_SCHEMA,
-            outputSchema: COMPANY_OUTPUT_SCHEMA,
-            processor,
-            existingTaskgroupId: isResumed ? payload!.taskgroupId : undefined,
-          })
-        )
+      // Flush each completed Task Group immediately so a timeout or error in
+      // one group never discards paid enrichments from the other groups.
+      const settled = await Promise.allSettled(
+        chunks.map(async (inputs, idx) => {
+          let createdTaskgroupId: string | undefined = isResumed
+            ? payload!.taskgroupId
+            : undefined;
+          try {
+            const group = await runParallelGroup({
+              groupIndex: idx,
+              inputs,
+              inputSchema: COMPANY_INPUT_SCHEMA,
+              outputSchema: COMPANY_OUTPUT_SCHEMA,
+              processor,
+              existingTaskgroupId: isResumed ? payload!.taskgroupId : undefined,
+              onTaskgroupCreated: (id) => {
+                createdTaskgroupId = id;
+                if (!taskgroupIds.includes(id)) taskgroupIds.push(id);
+              },
+            });
+
+            if (!taskgroupIds.includes(group.taskgroupId)) {
+              taskgroupIds.push(group.taskgroupId);
+            }
+            submitted += group.submitted;
+            completed += group.completed.length;
+            failed += group.failed.length;
+
+            const events: EnrichmentLedgerEvent[] = [];
+            const companies: EnrichedCompany[] = [];
+
+            for (const evt of group.completed as Event[]) {
+              const domain = evt.input.input.domain;
+              const raw = evt.output!.content;
+              const company = toEnrichedCompany(domain, raw);
+              companies.push(company);
+              events.push({
+                entityType: "company",
+                entityKey: domain,
+                provider: "parallel",
+                operation: "company_profile",
+                completedAt: new Date(),
+                outcome: "completed",
+                normalizedPayload: company,
+                rawPayload: raw,
+                sourceRunId: evt.run.run_id,
+              });
+            }
+
+            // Persist failed outcomes so dead/parked domains observe the 14-day cooldown
+            for (const failure of group.failed) {
+              const failedDomain = failure.input?.domain?.trim().toLowerCase();
+              if (!failedDomain) continue;
+              events.push({
+                entityType: "company",
+                entityKey: failedDomain,
+                provider: "parallel",
+                operation: "company_profile",
+                completedAt: new Date(),
+                outcome: "failed",
+                normalizedPayload: null,
+                rawPayload: { error: failure.error },
+                sourceRunId: failure.runId,
+              });
+            }
+
+            await flushLedgerEvents(events, companies);
+          } catch (err) {
+            failedGroups.push({
+              groupIndex: idx,
+              taskgroupId: createdTaskgroupId,
+              error: (err as Error).message,
+            });
+            throw err;
+          }
+        })
       );
 
-      for (const group of groupResults) {
-        taskgroupIds.push(group.taskgroupId);
-        submitted += group.submitted;
-        completed += group.completed.length;
-        failed += group.failed.length;
-
-        for (const evt of group.completed as Event[]) {
-          const domain = evt.input.input.domain;
-          const raw = evt.output!.content;
-          const company = toEnrichedCompany(domain, raw);
-          devProjectionCandidates.push(company);
-          ledgerEvents.push({
-            entityType: "company",
-            entityKey: domain,
-            provider: "parallel",
-            operation: "company_profile",
-            completedAt: new Date(),
-            outcome: "completed",
-            normalizedPayload: company,
-            rawPayload: raw,
-            sourceRunId: evt.run.run_id,
-          });
-        }
-
-        // Persist failed outcomes so dead/parked domains observe the 14-day cooldown
-        for (const failure of group.failed) {
-          const failedDomain = failure.input?.domain?.trim().toLowerCase();
-          if (!failedDomain) continue;
-          ledgerEvents.push({
-            entityType: "company",
-            entityKey: failedDomain,
-            provider: "parallel",
-            operation: "company_profile",
-            completedAt: new Date(),
-            outcome: "failed",
-            normalizedPayload: null,
-            rawPayload: { error: failure.error },
-            sourceRunId: failure.runId,
-          });
-        }
+      if (settled.length > 0 && failedGroups.length === settled.length) {
+        const details = failedGroups.map(formatGroupFailureWarning).join("; ");
+        throw new Error(`All Parallel company enrichment groups failed: ${details}`);
       }
     }
   }
 
-  const ledgerStats = warehouse
-    ? await recordEnrichmentEventsBatch(ledgerEvents, warehouse)
-    : { written: 0, skipped: ledgerEvents.length, eventIds: [] };
-
   // ── Phase B: Decoupled CRM projection pass from warehouse ledger ──────────────
-  // Always runs in production even when `domains.length === 0`, so previously
-  // failed CRM writes replay straight from `gtm.company_enrichment_current` at
-  // $0.00 Parallel spend.
-  const unsyncedRows: UnsyncedCompanyRow[] =
-    warehouse && isProd
-      ? await fetchUnsyncedCompanies(warehouse, {
-          limit: payload?.fetchLimit ?? Math.max(defaultLimit, 1_000),
-        })
-      : devProjectionCandidates.map((company, idx) => ({
-          eventId: ledgerStats.eventIds[idx] ?? `dev_${company.domain}`,
-          company,
-        }));
+  // Short-circuits cleanly in warehouse-only mode (`ATTIO_API_KEY` unset) so we
+  // never query unsynced rows or spam Slack with replay alerts.
+  let unsyncedRows: UnsyncedCompanyRow[] = [];
+  if (crmEnabled) {
+    unsyncedRows =
+      warehouse && isProd
+        ? await fetchUnsyncedCompanies(warehouse, {
+            limit: payload?.fetchLimit ?? Math.max(defaultLimit, 1_000),
+          })
+        : devProjectionCandidates;
+  } else if (completed > 0) {
+    console.log(
+      `[attio:skip] CRM projection disabled (${isProd ? "ATTIO_API_KEY not set — warehouse-only mode" : `ENVIRONMENT=${process.env.ENVIRONMENT ?? "unset"}`})`
+    );
+  }
 
-  if (submitted === 0 && unsyncedRows.length === 0) {
+  if (submitted === 0 && unsyncedRows.length === 0 && failedGroups.length === 0) {
     await notifySlack(
-      "ℹ️ *Company enrichment* — cohort is empty and all ledger rows are synced to CRM."
+      crmEnabled
+        ? "ℹ️ *Company enrichment* — cohort is empty and all ledger rows are synced to CRM."
+        : "ℹ️ *Company enrichment* — cohort is empty (warehouse-only mode)."
     );
     return {
       submitted: 0,
       completed: 0,
       failed: 0,
       taskgroupIds,
-      ledgerStats: { written: ledgerStats.written, skipped: ledgerStats.skipped },
+      failedGroups,
+      ledgerStats: { written: ledgerWritten, skipped: ledgerSkipped },
       crm: { ok: 0, skipped: 0, failed: 0, replayedFromLedger: 0 },
     };
   }
 
-  const syncRecords: CrmSyncRecord[] = [];
-  const pool = new AsyncWriterPool<UnsyncedCompanyRow>(
-    ENRICHMENT_DEFAULTS.crmConcurrency,
-    async (row) => {
-      try {
-        const res = await writeCompany(row.company);
-        if (res.status === "written") {
-          syncRecords.push({
-            entityType: "company",
-            entityKey: row.company.domain,
-            targetCrm: "attio",
-            sourceEventId: row.eventId,
-            status: "synced",
-            crmRecordId: res.recordId,
-            lastError: null,
-            syncedAt: new Date(),
-          });
-        }
-        return res.status;
-      } catch (err) {
-        syncRecords.push({
-          entityType: "company",
-          entityKey: row.company.domain,
-          targetCrm: "attio",
-          sourceEventId: row.eventId,
-          status: "failed",
-          lastError: (err as Error).message,
-          syncedAt: null,
-        });
-        throw err;
-      }
-    },
-    (row) => row.company.domain,
-    1 // Single retry layer (attioFetch already handles HTTP 429/5xx retries)
-  );
-
-  pool.enqueue(unsyncedRows);
-  pool.close();
-  await pool.drain();
-
-  if (warehouse && syncRecords.length > 0) {
-    await recordCrmSyncResultsBatch(syncRecords, warehouse);
-  }
+  const crmResult = crmEnabled
+    ? await projectBatchToCrm({
+        entityType: "company",
+        rows: unsyncedRows,
+        warehouse,
+        getKey: (row) => row.company.domain,
+        getEventId: (row) => row.eventId,
+        write: (row) => writeCompany(row.company),
+      })
+    : { ok: 0, skipped: 0, failed: 0 };
 
   const wallSeconds = Math.max(1, Math.round((Date.now() - startedAt) / 1_000));
-  const replayedFromLedger = Math.max(0, unsyncedRows.length - completed);
+  const replayedFromLedger = crmEnabled
+    ? Math.max(0, unsyncedRows.length - completed)
+    : 0;
 
   const modeNote =
     submitted === 0 && unsyncedRows.length > 0
@@ -324,15 +360,11 @@ export async function runCompanyEnrichment(
       failed,
       wallSeconds,
       processor,
-      crm: {
-        ok: pool.ok,
-        skipped: pool.skipped,
-        failed: pool.failed,
-        firstError: pool.errors[0]
-          ? `${pool.errors[0].id} — ${pool.errors[0].error}`
-          : undefined,
-      },
-      ledger: { written: ledgerStats.written, skipped: ledgerStats.skipped },
+      isMock,
+      crmEnabled,
+      crm: crmResult,
+      ledger: { written: ledgerWritten, skipped: ledgerSkipped },
+      warnings: failedGroups.map(formatGroupFailureWarning),
     })
   );
 
@@ -341,11 +373,12 @@ export async function runCompanyEnrichment(
     completed,
     failed,
     taskgroupIds,
-    ledgerStats: { written: ledgerStats.written, skipped: ledgerStats.skipped },
+    failedGroups,
+    ledgerStats: { written: ledgerWritten, skipped: ledgerSkipped },
     crm: {
-      ok: pool.ok,
-      skipped: pool.skipped,
-      failed: pool.failed,
+      ok: crmResult.ok,
+      skipped: crmResult.skipped,
+      failed: crmResult.failed,
       replayedFromLedger,
     },
   };

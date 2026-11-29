@@ -1,4 +1,4 @@
-import { buildScoringCohortSql, ENRICHMENT_DEFAULTS } from "../config/cohorts";
+import { buildScoringCohortSql } from "../config/cohorts";
 import {
   hasScoreChanged,
   parseFundingUsd,
@@ -6,7 +6,6 @@ import {
   type AccountScore,
   type StoredScoreSummary,
 } from "../domain/scoring";
-import { AsyncWriterPool } from "../integrations/attio/pool";
 import {
   writeScoreToAttio,
   type AttioWriteOutcome,
@@ -14,8 +13,7 @@ import {
 import { postToSlack } from "../integrations/slack";
 import {
   fetchUnsyncedScores,
-  recordCrmSyncResultsBatch,
-  type CrmSyncRecord,
+  projectBatchToCrm,
   type UnsyncedScoreRow,
 } from "../ledger/crm-sync";
 import {
@@ -56,6 +54,9 @@ export async function runScoreCompanies(
   const startedAt = Date.now();
   const isProd = process.env.ENVIRONMENT === "production";
   const isDryRun = Boolean(payload?.dryRun);
+  const crmEnabled = Boolean(
+    deps.writeScore || (isProd && process.env.ATTIO_API_KEY)
+  );
   const warehouse = deps.warehouse ?? getWarehouseClient();
   const writeScore = deps.writeScore ?? writeScoreToAttio;
   const notifySlack = deps.postSlack ?? postToSlack;
@@ -125,72 +126,53 @@ export async function runScoreCompanies(
 
   // ── Phase A: Batch-write changed score snapshots to warehouse ledger ──────────
   const scoredAt = new Date();
+  const sourceRunId =
+    payload?.sourceRunId ?? (payload?.forceAll ? `force_${scoredAt.getTime()}` : null);
   const snapshotRecords: ScoreSnapshotRecord[] = changedScores.map((score) => ({
     snapshotId,
     score,
     scoredAt,
-    sourceRunId: payload?.sourceRunId ?? null,
+    sourceRunId,
   }));
 
   const ledgerStats = await recordScoreSnapshotsBatch(snapshotRecords, warehouse);
 
   // ── Phase B: Decoupled CRM projection pass from `gtm.company_scores_current` ──
   // Replays any latest score snapshot whose Attio write previously failed, even
-  // if `changedScores.length === 0` on today's run.
-  const unsyncedScores: UnsyncedScoreRow[] = isProd
-    ? await fetchUnsyncedScores(warehouse, { limit: payload?.limit ?? 5_000 })
-    : changedScores.map((score, idx) => ({
-        eventId: ledgerStats.eventIds[idx] ?? `dev_${score.domain}`,
-        snapshotId,
-        score,
-      }));
-
-  const syncRecords: CrmSyncRecord[] = [];
-  const pool = new AsyncWriterPool<UnsyncedScoreRow>(
-    ENRICHMENT_DEFAULTS.crmConcurrency,
-    async (row) => {
-      try {
-        const res = await writeScore(row.score);
-        if (res.status === "written") {
-          syncRecords.push({
-            entityType: "score",
-            entityKey: row.score.domain,
-            targetCrm: "attio",
-            sourceEventId: row.eventId,
-            status: "synced",
-            crmRecordId: res.recordId,
-            lastError: null,
-            syncedAt: new Date(),
-          });
-        }
-        return res.status;
-      } catch (err) {
-        syncRecords.push({
-          entityType: "score",
-          entityKey: row.score.domain,
-          targetCrm: "attio",
-          sourceEventId: row.eventId,
-          status: "failed",
-          lastError: (err as Error).message,
-          syncedAt: null,
-        });
-        throw err;
-      }
-    },
-    (row) => row.score.domain,
-    1
-  );
-
-  pool.enqueue(unsyncedScores);
-  pool.close();
-  await pool.drain();
-
-  if (syncRecords.length > 0) {
-    await recordCrmSyncResultsBatch(syncRecords, warehouse);
+  // if `changedScores.length === 0`. Short-circuits cleanly in warehouse-only mode.
+  let unsyncedScores: UnsyncedScoreRow[] = [];
+  if (crmEnabled) {
+    unsyncedScores = isProd
+      ? await fetchUnsyncedScores(warehouse, { limit: payload?.limit ?? 5_000 })
+      : changedScores.map((score, idx) => ({
+          eventId: ledgerStats.eventIds[idx] ?? `dev_${score.domain}`,
+          snapshotId,
+          score,
+        }));
+  } else if (changedScores.length > 0) {
+    console.log(
+      `[attio:skip] CRM projection disabled (${isProd ? "ATTIO_API_KEY not set — warehouse-only mode" : `ENVIRONMENT=${process.env.ENVIRONMENT ?? "unset"}`})`
+    );
   }
 
+  const crmResult = crmEnabled
+    ? await projectBatchToCrm({
+        entityType: "score",
+        rows: unsyncedScores,
+        warehouse,
+        getKey: (row) => row.score.domain,
+        getEventId: (row) => row.eventId,
+        write: (row) => writeScore(row.score),
+      })
+    : { ok: 0, skipped: 0, failed: 0 };
+
   const wallSeconds = Math.max(1, Math.round((Date.now() - startedAt) / 1_000));
-  const replayedFromLedger = Math.max(0, unsyncedScores.length - changedScores.length);
+  const replayedFromLedger = crmEnabled
+    ? Math.max(0, unsyncedScores.length - changedScores.length)
+    : 0;
+  const crmLine = crmEnabled
+    ? `CRM: ${crmResult.ok} ok, ${crmResult.skipped} skipped, ${crmResult.failed} failed | Ledger: ${ledgerStats.written} written, ${ledgerStats.skipped} dev-skipped`
+    : `CRM: disabled (warehouse-only) | Ledger: ${ledgerStats.written} written, ${ledgerStats.skipped} dev-skipped`;
 
   await notifySlack(
     [
@@ -199,7 +181,7 @@ export async function runScoreCompanies(
         (replayedFromLedger > 0 ? ` | 🔁 ${replayedFromLedger} CRM replay(s)` : ""),
       `Grades: A+ ${gradeCounts["A+"]} | A ${gradeCounts["A"]} | B ${gradeCounts["B"]} | C ${gradeCounts["C"]}` +
         (fundingCapped > 0 ? ` | 🛡 ${fundingCapped} hallucinated funding cap(s)` : ""),
-      `CRM: ${pool.ok} ok, ${pool.skipped} skipped, ${pool.failed} failed | Ledger: ${ledgerStats.written} written, ${ledgerStats.skipped} dev-skipped`,
+      crmLine,
     ].join("\n")
   );
 
@@ -211,9 +193,9 @@ export async function runScoreCompanies(
     gradeCounts,
     ledgerStats: { written: ledgerStats.written, skipped: ledgerStats.skipped },
     crm: {
-      ok: pool.ok,
-      skipped: pool.skipped,
-      failed: pool.failed,
+      ok: crmResult.ok,
+      skipped: crmResult.skipped,
+      failed: crmResult.failed,
       replayedFromLedger,
     },
   };

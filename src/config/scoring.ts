@@ -59,6 +59,9 @@ export const SCORING_CONFIG = {
     "Senior Management",
   ] as const,
 
+  /** Minimum 30-day product events for a senior user to count as a power senior user. */
+  powerSeniorMinEvents30d: 20,
+
   /**
    * Engagement linear ramps: 0 below `min`, 100 at/above `max`.
    * Each of the four metrics contributes 25% of the Engagement score.

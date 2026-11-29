@@ -1,12 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { AttioHttpError } from "../integrations/attio/client";
 import { REDSHIFT_MAX_SQL_BYTES } from "../warehouse/sql";
 import type { WarehouseClient } from "../warehouse/types";
-import { buildCrmSyncBatchUpsert, crmSyncKey } from "./crm-sync";
+import {
+  buildCrmSyncBatchUpsert,
+  crmSyncKey,
+  isPermanentCrmError,
+} from "./crm-sync";
 import {
   buildLedgerBatchUpsert,
-  buildLedgerUpsertSql,
   enrichmentEventId,
-  recordEnrichmentEvent,
   recordEnrichmentEventsBatch,
   type EnrichmentLedgerEvent,
 } from "./events";
@@ -31,17 +34,6 @@ describe("enrichment ledger", () => {
     expect(a).toHaveLength(64);
   });
 
-  test("generates dialect-specific idempotent SQL for Postgres and Redshift", () => {
-    const pgSql = buildLedgerUpsertSql(SAMPLE_EVENT, "postgres");
-    expect(pgSql).toContain("INSERT INTO gtm.enrichment_events");
-    expect(pgSql).toContain("ON CONFLICT (event_id) DO NOTHING");
-    expect(pgSql).toContain("::JSONB");
-
-    const rsSql = buildLedgerUpsertSql(SAMPLE_EVENT, "redshift");
-    expect(rsSql).toContain("WHERE NOT EXISTS");
-    expect(rsSql).toContain("JSON_PARSE(");
-  });
-
   test("batches Postgres parameterized inserts and chunks Redshift statements under 85 KB", () => {
     const events: EnrichmentLedgerEvent[] = Array.from({ length: 5 }, (_, i) => ({
       ...SAMPLE_EVENT,
@@ -55,12 +47,15 @@ describe("enrichment ledger", () => {
     });
     expect(pgBatches).toHaveLength(3);
     expect(pgBatches[0]!.rowCount).toBe(2);
-    expect(pgBatches[0]!.params).toHaveLength(28);
-    expect(pgBatches[0]!.sql).toContain("$28");
+    expect(pgBatches[0]!.params).toHaveLength(26);
+    expect(pgBatches[0]!.sql).toContain("ON CONFLICT (event_id) DO NOTHING");
+    expect(pgBatches[0]!.sql).toContain("::JSONB");
 
     const rsBatches = buildLedgerBatchUpsert(events, "redshift");
     expect(rsBatches.length).toBeGreaterThan(1);
     for (const batch of rsBatches) {
+      expect(batch.sql).toContain("WHERE NOT EXISTS");
+      expect(batch.sql).toContain("JSON_PARSE(");
       expect(Buffer.byteLength(batch.sql, "utf8")).toBeLessThanOrEqual(
         REDSHIFT_MAX_SQL_BYTES
       );
@@ -80,8 +75,9 @@ describe("enrichment ledger", () => {
     const prevEnv = process.env.ENVIRONMENT;
     try {
       process.env.ENVIRONMENT = "development";
-      const devResult = await recordEnrichmentEvent(SAMPLE_EVENT, fakeWarehouse);
-      expect(devResult.status).toBe("skipped");
+      const devResult = await recordEnrichmentEventsBatch([SAMPLE_EVENT], fakeWarehouse);
+      expect(devResult.written).toBe(0);
+      expect(devResult.skipped).toBe(1);
       expect(executed).toHaveLength(0);
 
       process.env.ENVIRONMENT = "production";
@@ -91,7 +87,7 @@ describe("enrichment ledger", () => {
       );
       expect(batchResult.written).toBe(2);
       expect(executed).toHaveLength(1);
-      expect(executed[0]!.params).toHaveLength(28);
+      expect(executed[0]!.params).toHaveLength(26);
     } finally {
       process.env.ENVIRONMENT = prevEnv;
     }
@@ -99,6 +95,16 @@ describe("enrichment ledger", () => {
 });
 
 describe("CRM sync state ledger", () => {
+  test("classifies permanent 4xx vs retryable 408/429/5xx CRM errors", () => {
+    expect(isPermanentCrmError(new AttioHttpError(400, "invalid attribute"))).toBe(true);
+    expect(isPermanentCrmError(new AttioHttpError(422, "unprocessable"))).toBe(true);
+    expect(isPermanentCrmError(new Error("Attio upsert failed (404): not found"))).toBe(true);
+    expect(isPermanentCrmError(new AttioHttpError(408, "timeout"))).toBe(false);
+    expect(isPermanentCrmError(new AttioHttpError(429, "rate limit"))).toBe(false);
+    expect(isPermanentCrmError(new AttioHttpError(503, "unavailable"))).toBe(false);
+    expect(isPermanentCrmError(new Error("ECONNRESET"))).toBe(false);
+  });
+
   test("builds deterministic sync keys and dialect-appropriate batch upserts", () => {
     const k1 = crmSyncKey("Attio", "company", "Stripe.COM ", "ev_1");
     const k2 = crmSyncKey("attio", "company", "stripe.com", "ev_1");
@@ -110,8 +116,8 @@ describe("CRM sync state ledger", () => {
       entityKey: "monzo.com",
       targetCrm: "attio",
       sourceEventId: "ev_monzo",
-      status: "failed" as const,
-      lastError: "Attio 429 rate limit",
+      status: "failed_permanent" as const,
+      lastError: "Attio upsert failed (400): invalid field",
       syncedAt: null,
     };
 

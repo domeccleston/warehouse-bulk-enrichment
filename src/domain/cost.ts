@@ -49,29 +49,42 @@ export function formatEnrichmentSlackSummary(input: {
   failed: number;
   wallSeconds: number;
   processor: string;
+  isMock?: boolean;
+  crmEnabled?: boolean;
   crm: { ok: number; skipped: number; failed: number; firstError?: string };
   ledger: { written: number; skipped: number };
+  warnings?: string[];
 }): string {
   const failRate =
     input.submitted > 0
       ? ((input.failed / input.submitted) * 100).toFixed(1)
       : "0.0";
   const cost = calculateRunCost({
-    submitted: input.submitted,
+    submitted: input.isMock ? 0 : input.submitted,
     processor: input.processor,
     wallSeconds: input.wallSeconds,
   });
+  const parallelLabel = input.isMock
+    ? `$0.00 (mock — ${input.submitted} simulated @ ${input.processor})`
+    : cost.parallelLabel;
+  const crmLine =
+    input.crmEnabled === false
+      ? `CRM: disabled (warehouse-only) | Ledger: ${input.ledger.written} written, ${input.ledger.skipped} dev-skipped`
+      : `CRM: ${input.crm.ok} ok, ${input.crm.skipped} skipped, ${input.crm.failed} failed | Ledger: ${input.ledger.written} written, ${input.ledger.skipped} dev-skipped`;
 
   const lines = [
     `📊 *${input.stage} enrichment complete*`,
     `_${input.modeNote}_`,
     `✅ ${input.completed} enriched | ❌ ${input.failed} failed (${failRate}%) | ⏱ ${input.wallSeconds}s`,
-    `💰 Parallel: ${cost.parallelLabel} | Trigger.dev: ${cost.triggerLabel}`,
-    `CRM: ${input.crm.ok} ok, ${input.crm.skipped} skipped, ${input.crm.failed} failed | Ledger: ${input.ledger.written} written, ${input.ledger.skipped} dev-skipped`,
+    `💰 Parallel: ${parallelLabel} | Trigger.dev: ${cost.triggerLabel}`,
+    crmLine,
   ];
 
   if (input.crm.firstError) {
     lines.push(`First CRM error: ${input.crm.firstError}`);
+  }
+  for (const warning of input.warnings ?? []) {
+    lines.push(`⚠️ ${warning}`);
   }
   return lines.join("\n");
 }

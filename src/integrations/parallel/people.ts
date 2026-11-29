@@ -5,6 +5,7 @@ export interface PersonInput {
 }
 
 export interface EnrichedPerson {
+  full_name?: string;
   job_title: string;
   department: string;
   seniority: string;
@@ -98,7 +99,10 @@ export const PERSON_OUTPUT_SCHEMA = {
   },
 };
 
-export function toEnrichedPerson(out: Partial<EnrichedPerson>): EnrichedPerson {
+export function toEnrichedPerson(
+  out: Partial<EnrichedPerson>,
+  fullName?: string | null
+): EnrichedPerson {
   const rawTenure =
     typeof out.tenure_months === "number"
       ? out.tenure_months
@@ -112,8 +116,15 @@ export function toEnrichedPerson(out: Partial<EnrichedPerson>): EnrichedPerson {
     out.employment_type && VALID_EMPLOYMENT_TYPES.has(out.employment_type)
       ? out.employment_type
       : "Unknown";
+  const resolvedName =
+    typeof fullName === "string" && fullName.trim()
+      ? fullName.trim()
+      : typeof out.full_name === "string" && out.full_name.trim()
+        ? out.full_name.trim()
+        : undefined;
 
   return {
+    ...(resolvedName ? { full_name: resolvedName } : {}),
     job_title: typeof out.job_title === "string" ? out.job_title.trim() : "",
     department:
       typeof out.department === "string" && out.department.trim()
@@ -134,7 +145,7 @@ export function toEnrichedPerson(out: Partial<EnrichedPerson>): EnrichedPerson {
 /** Deterministic mock person enrichment for `--mock` local runs. */
 export function mockParallelPersonOutput(email: string): EnrichedPerson {
   const local = email.trim().toLowerCase().split("@")[0] ?? "user";
-  if (local === "ada" || local === "vp") {
+  if (local === "ada" || local.startsWith("vp")) {
     return {
       job_title: "VP Engineering",
       department: "Engineering",
@@ -146,7 +157,7 @@ export function mockParallelPersonOutput(email: string): EnrichedPerson {
       employment_type: "Direct",
     };
   }
-  if (local === "grace" || local === "maya") {
+  if (local === "grace" || local === "maya" || local.startsWith("dir")) {
     return {
       job_title: "Director of Platform",
       department: "Engineering",
@@ -158,7 +169,12 @@ export function mockParallelPersonOutput(email: string): EnrichedPerson {
       employment_type: "Direct",
     };
   }
-  if (local === "alan" || local === "karri" || local === "founder") {
+  if (
+    local === "alan" ||
+    local === "karri" ||
+    local === "founder" ||
+    local.startsWith("cto")
+  ) {
     return {
       job_title: "CTO",
       department: "Engineering",

@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { getWarehouseClient } from "../warehouse";
 import {
+  chunkRedshiftUnionStatements,
   fitJsonForDialect,
-  REDSHIFT_MAX_SQL_BYTES,
   sqlJson,
-  sqlNullableString,
   sqlString,
   sqlTimestamp,
+  toIsoTimestamp,
 } from "../warehouse/sql";
 import type { WarehouseClient, WarehouseDialect } from "../warehouse/types";
 
@@ -16,7 +16,6 @@ export type EnrichmentOutcome = "completed" | "no_data" | "failed";
 export interface EnrichmentLedgerEvent<TNormalized = unknown, TRaw = unknown> {
   entityType: EnrichmentEntityType;
   entityKey: string;
-  crmRecordId?: string | null;
   provider: "parallel";
   operation: "company_profile" | "person_profile";
   requestedAt?: Date | string | null;
@@ -26,11 +25,6 @@ export interface EnrichmentLedgerEvent<TNormalized = unknown, TRaw = unknown> {
   rawPayload?: TRaw | null;
   sourceRunId: string;
   schemaVersion?: number;
-}
-
-export interface LedgerWriteResult {
-  eventId: string;
-  status: "written" | "skipped";
 }
 
 export interface BatchSqlStatement {
@@ -61,10 +55,6 @@ export function enrichmentEventId(event: EnrichmentLedgerEvent): string {
   return createHash("sha256").update(enrichmentDedupeKey(event)).digest("hex");
 }
 
-function toIsoTimestamp(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
 function redshiftSelectRow(event: EnrichmentLedgerEvent): string {
   const eventId = enrichmentEventId(event);
   const dedupeKey = enrichmentDedupeKey(event);
@@ -77,71 +67,7 @@ function redshiftSelectRow(event: EnrichmentLedgerEvent): string {
   const raw = sqlJson(event.rawPayload, "redshift");
   const schemaVersion = event.schemaVersion ?? 1;
 
-  return `SELECT ${sqlString(eventId)} AS event_id, ${sqlString(dedupeKey)} AS dedupe_key, ${sqlString(event.entityType)} AS entity_type, ${sqlString(entityKey)} AS entity_key, ${sqlNullableString(event.crmRecordId)}::VARCHAR(128) AS crm_record_id, ${sqlString(event.provider)} AS provider, ${sqlString(event.operation)} AS operation, ${requestedAt} AS requested_at, ${completedAt} AS completed_at, ${sqlString(event.outcome)} AS outcome, ${normalized} AS normalized_payload, ${raw} AS raw_payload, ${sqlString(event.sourceRunId)} AS source_run_id, ${schemaVersion} AS schema_version`;
-}
-
-/**
- * Builds an idempotent SQL upsert for a single enrichment event.
- */
-export function buildLedgerUpsertSql(
-  event: EnrichmentLedgerEvent,
-  dialect: WarehouseDialect
-): string {
-  const eventId = enrichmentEventId(event);
-  const dedupeKey = enrichmentDedupeKey(event);
-  const entityKey = canonicalKey(event.entityType, event.entityKey);
-  const requestedAt = event.requestedAt
-    ? sqlTimestamp(event.requestedAt)
-    : "NULL::TIMESTAMPTZ";
-  const completedAt = sqlTimestamp(event.completedAt);
-  const normalized = sqlJson(event.normalizedPayload, dialect);
-  const raw = sqlJson(event.rawPayload, dialect);
-  const schemaVersion = event.schemaVersion ?? 1;
-
-  if (dialect === "postgres") {
-    return `
-INSERT INTO gtm.enrichment_events (
-  event_id, dedupe_key, entity_type, entity_key, crm_record_id,
-  provider, operation, requested_at, completed_at, outcome,
-  normalized_payload, raw_payload, source_run_id, schema_version
-) VALUES (
-  ${sqlString(eventId)},
-  ${sqlString(dedupeKey)},
-  ${sqlString(event.entityType)},
-  ${sqlString(entityKey)},
-  ${sqlNullableString(event.crmRecordId)},
-  ${sqlString(event.provider)},
-  ${sqlString(event.operation)},
-  ${requestedAt},
-  ${completedAt},
-  ${sqlString(event.outcome)},
-  ${normalized},
-  ${raw},
-  ${sqlString(event.sourceRunId)},
-  ${schemaVersion}
-)
-ON CONFLICT (event_id) DO NOTHING;
-`.trim();
-  }
-
-  return `
-INSERT INTO gtm.enrichment_events (
-  event_id, dedupe_key, entity_type, entity_key, crm_record_id,
-  provider, operation, requested_at, completed_at, outcome,
-  normalized_payload, raw_payload, source_run_id, schema_version
-)
-SELECT
-  source.event_id, source.dedupe_key, source.entity_type, source.entity_key,
-  source.crm_record_id, source.provider, source.operation, source.requested_at,
-  source.completed_at, source.outcome, source.normalized_payload, source.raw_payload,
-  source.source_run_id, source.schema_version
-FROM (
-  ${redshiftSelectRow(event)}
-) AS source
-WHERE NOT EXISTS (
-  SELECT 1 FROM gtm.enrichment_events existing WHERE existing.event_id = source.event_id
-);
-`.trim();
+  return `SELECT ${sqlString(eventId)} AS event_id, ${sqlString(dedupeKey)} AS dedupe_key, ${sqlString(event.entityType)} AS entity_type, ${sqlString(entityKey)} AS entity_key, ${sqlString(event.provider)} AS provider, ${sqlString(event.operation)} AS operation, ${requestedAt} AS requested_at, ${completedAt} AS completed_at, ${sqlString(event.outcome)} AS outcome, ${normalized} AS normalized_payload, ${raw} AS raw_payload, ${sqlString(event.sourceRunId)} AS source_run_id, ${schemaVersion} AS schema_version`;
 }
 
 /**
@@ -157,7 +83,6 @@ export function buildLedgerBatchUpsert(
 ): BatchSqlStatement[] {
   if (events.length === 0) return [];
 
-  // Deduplicate within the batch by deterministic event_id
   const uniqueById = new Map<string, EnrichmentLedgerEvent>();
   for (const event of events) {
     uniqueById.set(enrichmentEventId(event), event);
@@ -175,16 +100,11 @@ export function buildLedgerBatchUpsert(
 
       for (const event of slice) {
         const base = params.length;
-        const eventId = enrichmentEventId(event);
-        const dedupeKey = enrichmentDedupeKey(event);
-        const entityKey = canonicalKey(event.entityType, event.entityKey);
-
         params.push(
-          eventId,
-          dedupeKey,
+          enrichmentEventId(event),
+          enrichmentDedupeKey(event),
           event.entityType,
-          entityKey,
-          event.crmRecordId ?? null,
+          canonicalKey(event.entityType, event.entityKey),
           event.provider,
           event.operation,
           event.requestedAt ? toIsoTimestamp(event.requestedAt) : null,
@@ -197,13 +117,13 @@ export function buildLedgerBatchUpsert(
         );
 
         rowPlaceholders.push(
-          `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}::TIMESTAMPTZ, $${base + 9}::TIMESTAMPTZ, $${base + 10}, $${base + 11}::JSONB, $${base + 12}::JSONB, $${base + 13}, $${base + 14})`
+          `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}::TIMESTAMPTZ, $${base + 8}::TIMESTAMPTZ, $${base + 9}, $${base + 10}::JSONB, $${base + 11}::JSONB, $${base + 12}, $${base + 13})`
         );
       }
 
       const sql = `
 INSERT INTO gtm.enrichment_events (
-  event_id, dedupe_key, entity_type, entity_key, crm_record_id,
+  event_id, dedupe_key, entity_type, entity_key,
   provider, operation, requested_at, completed_at, outcome,
   normalized_payload, raw_payload, source_run_id, schema_version
 ) VALUES
@@ -217,58 +137,25 @@ ON CONFLICT (event_id) DO NOTHING;
     return statements;
   }
 
-  // Redshift: size-bounded sequential chunks below 85 KB (Data API max is 100 KB)
-  const maxBytes = options.redshiftMaxSqlBytes ?? REDSHIFT_MAX_SQL_BYTES;
-  const header = `INSERT INTO gtm.enrichment_events (
-  event_id, dedupe_key, entity_type, entity_key, crm_record_id,
+  return chunkRedshiftUnionStatements({
+    header: `INSERT INTO gtm.enrichment_events (
+  event_id, dedupe_key, entity_type, entity_key,
   provider, operation, requested_at, completed_at, outcome,
   normalized_payload, raw_payload, source_run_id, schema_version
 )
 SELECT
   source.event_id, source.dedupe_key, source.entity_type, source.entity_key,
-  source.crm_record_id, source.provider, source.operation, source.requested_at,
-  source.completed_at, source.outcome, source.normalized_payload, source.raw_payload,
+  source.provider, source.operation, source.requested_at, source.completed_at,
+  source.outcome, source.normalized_payload, source.raw_payload,
   source.source_run_id, source.schema_version
-FROM (\n`;
-  const footer = `\n) AS source
+FROM (\n`,
+    footer: `\n) AS source
 WHERE NOT EXISTS (
   SELECT 1 FROM gtm.enrichment_events existing WHERE existing.event_id = source.event_id
-);`;
-  const overheadBytes = Buffer.byteLength(header + footer, "utf8");
-  const separator = "\nUNION ALL\n";
-  const sepBytes = Buffer.byteLength(separator, "utf8");
-
-  const statements: BatchSqlStatement[] = [];
-  let currentRows: string[] = [];
-  let currentBytes = overheadBytes;
-
-  const flush = () => {
-    if (currentRows.length === 0) return;
-    statements.push({
-      sql: `${header}${currentRows.join(separator)}${footer}`,
-      rowCount: currentRows.length,
-    });
-    currentRows = [];
-    currentBytes = overheadBytes;
-  };
-
-  for (const event of deduped) {
-    const rowSql = redshiftSelectRow(event);
-    const rowBytes = Buffer.byteLength(rowSql, "utf8");
-    const projectedBytes =
-      currentRows.length === 0
-        ? overheadBytes + rowBytes
-        : currentBytes + sepBytes + rowBytes;
-
-    if (currentRows.length > 0 && projectedBytes > maxBytes) {
-      flush();
-    }
-    currentRows.push(rowSql);
-    currentBytes += (currentRows.length > 1 ? sepBytes : 0) + rowBytes;
-  }
-  flush();
-
-  return statements;
+);`,
+    rows: deduped.map(redshiftSelectRow),
+    maxBytes: options.redshiftMaxSqlBytes,
+  });
 }
 
 /**
@@ -303,20 +190,4 @@ export async function recordEnrichmentEventsBatch(
   }
 
   return { written, skipped: 0, eventIds };
-}
-
-/**
- * Persists a single enrichment event to the warehouse ledger.
- * Safely skips writes when `ENVIRONMENT !== "production"`.
- */
-export async function recordEnrichmentEvent(
-  event: EnrichmentLedgerEvent,
-  client: WarehouseClient = getWarehouseClient()
-): Promise<LedgerWriteResult> {
-  const eventId = enrichmentEventId(event);
-  const res = await recordEnrichmentEventsBatch([event], client);
-  return {
-    eventId,
-    status: res.written > 0 ? "written" : "skipped",
-  };
 }

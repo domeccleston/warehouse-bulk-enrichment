@@ -3,6 +3,16 @@ const MAX_RETRIES = 5;
 
 export type WriteResult = "written" | "skipped";
 
+export class AttioHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, body: string) {
+    super(`Attio upsert failed (${status}): ${body}`);
+    this.name = "AttioHttpError";
+    this.status = status;
+  }
+}
+
 export async function attioFetch(
   path: string,
   init: RequestInit = {}
@@ -49,9 +59,7 @@ export async function attioWriteJson<T>(
 
   const res = await attioFetch(path, init);
   if (!res.ok) {
-    throw new Error(
-      `Attio upsert failed (${res.status}): ${await res.text()}`
-    );
+    throw new AttioHttpError(res.status, await res.text());
   }
   return { status: "written", data: (await res.json()) as T };
 }

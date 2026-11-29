@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { AsyncWriterPool } from "./pool";
+import { parseFullNameForAttio, writePersonToAttio } from "./writers";
 
-describe("AsyncWriterPool", () => {
+describe("AsyncWriterPool & Attio writers", () => {
   test("processes concurrent items, retries 429s, and isolates permanent failures", async () => {
     let attemptsForFlaky = 0;
 
@@ -39,5 +40,32 @@ describe("AsyncWriterPool", () => {
     expect(pool.skipped).toBe(1);
     expect(pool.failed).toBe(1);
     expect(pool.errors[0]?.id).toBe("bad-400");
+  });
+
+  test("parses full names for Attio and skips No data found people", async () => {
+    expect(parseFullNameForAttio("Ada Byron Lovelace")).toEqual({
+      first_name: "Ada",
+      last_name: "Byron Lovelace",
+      full_name: "Ada Byron Lovelace",
+    });
+    expect(parseFullNameForAttio("Prince")).toEqual({
+      first_name: "Prince",
+      last_name: "",
+      full_name: "Prince",
+    });
+    expect(parseFullNameForAttio("   ")).toBeNull();
+
+    const skipped = await writePersonToAttio("ghost@acme.com", {
+      full_name: "Ghost User",
+      job_title: "",
+      department: "Unknown",
+      seniority: "Unknown",
+      linkedin_url: "",
+      city: "",
+      country: "",
+      tenure_months: 0,
+      employment_type: "No data found",
+    });
+    expect(skipped).toEqual({ status: "skipped", recordId: null });
   });
 });

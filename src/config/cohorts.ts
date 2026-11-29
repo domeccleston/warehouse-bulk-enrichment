@@ -1,4 +1,7 @@
-import { personalEmailWhereClause } from "../domain/email-domains";
+import {
+  canonicalDomainSqlExpr,
+  personalEmailWhereClause,
+} from "../domain/email-domains";
 import type { WarehouseDialect } from "../warehouse/types";
 import { SCORING_CONFIG } from "./scoring";
 
@@ -71,15 +74,17 @@ export function buildCompanyCohortSql(options: {
     : `AND ${intervalFilter("ce.enriched_at", ENRICHMENT_DEFAULTS.recencyTtlDays, options.dialect)}
   AND ${recentFailureExclusion("company", "m.domain", options.dialect)}`;
 
+  const domainExpr = canonicalDomainSqlExpr("u.email");
+
   return `
 WITH multi_user_domains AS (
   SELECT
-    TRIM(LOWER(SPLIT_PART(u.email, '@', 2))) AS domain,
+    ${domainExpr} AS domain,
     COUNT(DISTINCT u.id) AS user_count
   FROM analytics.users u
   WHERE u.deleted_at IS NULL
     AND ${personalEmailWhereClause("u.email")}
-  GROUP BY TRIM(LOWER(SPLIT_PART(u.email, '@', 2)))
+  GROUP BY ${domainExpr}
   HAVING COUNT(DISTINCT u.id) >= ${ENRICHMENT_DEFAULTS.minUsersPerCompany}
 )
 SELECT
@@ -109,6 +114,7 @@ export function buildPeopleCohortSql(options: {
   const limit = Math.min(5_000, Math.max(1, Math.trunc(options.fetchLimit)));
   const minHeadcount =
     options.minHeadcount ?? ENRICHMENT_DEFAULTS.minCompanyHeadcountForPeople;
+  const domainExpr = canonicalDomainSqlExpr("u.email");
   const recencyClause = options.force
     ? ""
     : `AND ${intervalFilter("pe.enriched_at", ENRICHMENT_DEFAULTS.recencyTtlDays, options.dialect)}
@@ -117,12 +123,12 @@ export function buildPeopleCohortSql(options: {
   return `
 SELECT
   TRIM(LOWER(u.email)) AS email,
-  TRIM(LOWER(SPLIT_PART(u.email, '@', 2))) AS domain,
+  ${domainExpr} AS domain,
   u.full_name,
   ce.name AS company
 FROM analytics.users u
 JOIN gtm.company_enrichment_current ce
-  ON ce.domain = TRIM(LOWER(SPLIT_PART(u.email, '@', 2)))
+  ON ce.domain = ${domainExpr}
 LEFT JOIN gtm.person_enrichment_current pe
   ON pe.email = TRIM(LOWER(u.email))
 WHERE u.deleted_at IS NULL
@@ -145,6 +151,8 @@ export function buildScoringCohortSql(options: {
   limit?: number;
 }): string {
   const seniorList = SCORING_CONFIG.seniorityTitles.map((s) => `'${s}'`).join(", ");
+  const powerMinEvents = SCORING_CONFIG.powerSeniorMinEvents30d;
+  const domainExpr = canonicalDomainSqlExpr("u.email");
   const last30 = daysAgoExpr(30, options.dialect);
   const last60 = daysAgoExpr(60, options.dialect);
   const limitClause = options.limit ? `LIMIT ${Math.max(1, Math.trunc(options.limit))}` : "";
@@ -152,7 +160,7 @@ export function buildScoringCohortSql(options: {
   return `
 WITH user_activity AS (
   SELECT
-    TRIM(LOWER(SPLIT_PART(u.email, '@', 2))) AS domain,
+    ${domainExpr} AS domain,
     u.id AS user_id,
     CASE WHEN pe.seniority IN (${seniorList}) THEN TRUE ELSE FALSE END AS is_senior,
     COUNT(CASE WHEN e.occurred_at >= ${last30} THEN 1 END) AS events_30d,
@@ -170,7 +178,7 @@ domain_engagement AS (
     COUNT(DISTINCT CASE WHEN events_30d > 0 THEN user_id END) AS mau_30d,
     COUNT(DISTINCT CASE WHEN events_prev_30d > 0 THEN user_id END) AS mau_previous_month,
     COUNT(DISTINCT CASE WHEN is_senior AND events_30d > 0 THEN user_id END) AS senior_mau_30d,
-    COUNT(DISTINCT CASE WHEN is_senior AND events_30d >= 20 THEN user_id END) AS power_senior_mau_30d
+    COUNT(DISTINCT CASE WHEN is_senior AND events_30d >= ${powerMinEvents} THEN user_id END) AS power_senior_mau_30d
   FROM user_activity
   GROUP BY domain
 )

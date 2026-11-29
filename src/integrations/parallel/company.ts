@@ -1,4 +1,7 @@
-import { normalizeCompanyDomain } from "../../domain/email-domains";
+import {
+  normalizeCompanyDomain,
+  VALID_DOMAIN_REGEX,
+} from "../../domain/email-domains";
 
 export interface CompanyInput {
   domain: string;
@@ -99,9 +102,6 @@ export const COMPANY_OUTPUT_SCHEMA = {
     },
   },
 };
-
-const VALID_DOMAIN_REGEX =
-  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
 function sanitizeNonNegativeInt(raw: unknown): number | null {
   if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {

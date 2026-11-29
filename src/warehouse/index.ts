@@ -28,7 +28,3 @@ export async function closeWarehouseClient(): Promise<void> {
     await client.close?.();
   }
 }
-
-export function setWarehouseClientForTests(client: WarehouseClient | null): void {
-  activeClient = client;
-}

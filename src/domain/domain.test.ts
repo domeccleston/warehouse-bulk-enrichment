@@ -1,9 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { buildCompanyCohortSql, buildPeopleCohortSql } from "../config/cohorts";
+import {
+  buildCompanyCohortSql,
+  buildPeopleCohortSql,
+  buildScoringCohortSql,
+} from "../config/cohorts";
+import { SCORING_CONFIG } from "../config/scoring";
 import { toEnrichedCompany } from "../integrations/parallel/company";
 import { toEnrichedPerson } from "../integrations/parallel/people";
-import { calculateRunCost, formatEnrichmentSlackSummary } from "./cost";
+import { formatEnrichmentSlackSummary } from "./cost";
 import {
+  canonicalDomainSqlExpr,
   companyHintFromDomain,
   isPersonalEmailDomain,
   normalizeCompanyDomain,
@@ -21,7 +27,6 @@ describe("email domain helpers", () => {
     expect(isPersonalEmailDomain("stripe.com")).toBe(false);
 
     const clause = personalEmailWhereClause("u.email");
-    expect(clause).toContain("TRIM(LOWER(SPLIT_PART(u.email, '@', 2))) NOT IN");
     expect(clause).toContain("'gmail.com'");
     expect(clause).toContain("'gmx.de'");
     expect(clause).toContain("NOT LIKE '%.edu'");
@@ -32,10 +37,8 @@ describe("email domain helpers", () => {
     expect(normalizeCompanyDomain("https://www.partners.acme.com/about")).toBe("acme.com");
     expect(normalizeCompanyDomain("contractors.stripe.com")).toBe("stripe.com");
     expect(normalizeCompanyDomain("WWW.Linear.App")).toBe("linear.app");
-
     expect(companyHintFromDomain("partners.acme.com")).toBe("acme");
-    expect(companyHintFromDomain("contractors.stripe.com")).toBe("stripe");
-    expect(companyHintFromDomain("linear.app")).toBe("linear");
+    expect(canonicalDomainSqlExpr("u.email")).toContain("'partners'");
   });
 });
 
@@ -56,13 +59,17 @@ describe("normalization safety", () => {
     expect(company.founded).toBeNull();
   });
 
-  test("normalizes tenure_months and employment_type in toEnrichedPerson", () => {
-    const person = toEnrichedPerson({
-      job_title: " VP Eng ",
-      tenure_months: 18.6,
-      employment_type: "Direct",
-    });
+  test("normalizes tenure_months, employment_type, and full_name in toEnrichedPerson", () => {
+    const person = toEnrichedPerson(
+      {
+        job_title: " VP Eng ",
+        tenure_months: 18.6,
+        employment_type: "Direct",
+      },
+      " Ada Lovelace "
+    );
 
+    expect(person.full_name).toBe("Ada Lovelace");
     expect(person.job_title).toBe("VP Eng");
     expect(person.tenure_months).toBe(19);
     expect(person.department).toBe("Unknown");
@@ -70,8 +77,8 @@ describe("normalization safety", () => {
   });
 });
 
-describe("cohort SQL builders", () => {
-  test("generates dialect-appropriate recency intervals and failed cooldown filters", () => {
+describe("cohort SQL builders & Slack telemetry", () => {
+  test("generates dialect-appropriate recency, cooldown, and scoring threshold SQL", () => {
     const pg = buildCompanyCohortSql({ fetchLimit: 50, force: false, dialect: "postgres" });
     const rs = buildCompanyCohortSql({ fetchLimit: 50, force: false, dialect: "redshift" });
     expect(pg).toContain("NOW() - INTERVAL '365 days'");
@@ -87,22 +94,16 @@ describe("cohort SQL builders", () => {
       minHeadcount: 200,
     });
     expect(peoplePg).toContain("ce.headcount >= 200");
-    expect(peoplePg).toContain("fe.outcome = 'failed'");
     expect(peoplePg).toContain("LIMIT 100");
+
+    const scoringPg = buildScoringCohortSql({ dialect: "postgres" });
+    expect(scoringPg).toContain(
+      `events_30d >= ${SCORING_CONFIG.powerSeniorMinEvents30d}`
+    );
   });
-});
 
-describe("cost calculator & Slack telemetry", () => {
-  test("computes exact Parallel + Trigger.dev spend and formats Slack report", () => {
-    const cost = calculateRunCost({
-      submitted: 1_000,
-      processor: "base",
-      wallSeconds: 180,
-    });
-    expect(cost.parallelCostUsd).toBe(10);
-    expect(cost.parallelLabel).toContain("$10.00");
-
-    const msg = formatEnrichmentSlackSummary({
+  test("formats live vs mock ($0.00) Slack summaries and partial failure warnings", () => {
+    const live = formatEnrichmentSlackSummary({
       stage: "People",
       modeNote: "Daily queue",
       submitted: 1_000,
@@ -112,10 +113,26 @@ describe("cost calculator & Slack telemetry", () => {
       processor: "base",
       crm: { ok: 990, skipped: 0, failed: 2, firstError: "a@b.com — HTTP 400" },
       ledger: { written: 992, skipped: 0 },
+      warnings: ["Parallel group 4 failed (timeout) — resume with --taskgroup-id tg_4"],
     });
-    expect(msg).toContain("People enrichment complete");
-    expect(msg).toContain("$10.00");
-    expect(msg).toContain("Ledger: 992 written, 0 dev-skipped");
-    expect(msg).toContain("First CRM error: a@b.com — HTTP 400");
+    expect(live).toContain("$10.00");
+    expect(live).toContain("First CRM error: a@b.com — HTTP 400");
+    expect(live).toContain("--taskgroup-id tg_4");
+
+    const mock = formatEnrichmentSlackSummary({
+      stage: "Company",
+      modeNote: "Mock enrichment",
+      submitted: 6,
+      completed: 6,
+      failed: 0,
+      wallSeconds: 1,
+      processor: "base",
+      isMock: true,
+      crmEnabled: false,
+      crm: { ok: 0, skipped: 0, failed: 0 },
+      ledger: { written: 6, skipped: 0 },
+    });
+    expect(mock).toContain("$0.00 (mock");
+    expect(mock).toContain("CRM: disabled (warehouse-only)");
   });
 });

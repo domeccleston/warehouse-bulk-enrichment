@@ -5,7 +5,9 @@
 
 Scheduled company enrichment, people enrichment, and account scoring driven by your SQL warehouse. Uses Parallel AI, Trigger.dev, Postgres or the AWS Redshift Data API, Attio, and Slack.
 
-Results are batch-written to append-only ledger tables in your warehouse (`gtm.enrichment_events`, `gtm.company_score_snapshots`) before a decoupled projection pass syncs unsynced rows to Attio and tracks sync status in `gtm.crm_sync_state`. If a CRM write fails, the next run replays it directly from the warehouse ledger at **$0.00 additional Parallel spend**.
+> **Note — Reference implementation:** This repository is primarily reference material extracted from real production warehouse enrichment and PLG scoring pipelines, not a generic plug-and-play framework. It is intentionally opinionated around Postgres/Redshift, Parallel AI, Attio, Trigger.dev, and Slack—meant to be read, forked, and adapted to your own warehouse tables, enrichment providers, and CRM schema.
+
+Results are batch-written to append-only ledger tables in your warehouse (`gtm.enrichment_events`, `gtm.company_score_snapshots`) before a decoupled projection pass syncs unsynced rows to Attio and tracks sync status in `gtm.crm_sync_state`. If a CRM write fails transiently, the next run replays it directly from the warehouse ledger at **$0.00 additional Parallel spend**.
 
 ## Local demo (no DB or API keys)
 
@@ -73,8 +75,8 @@ flowchart LR
 ### Decoupled CRM replay (`gtm.crm_sync_state`)
 
 Each stage separates warehouse persistence from CRM projection:
-- **Step A:** Batch-write enrichment events or score snapshots to the warehouse ledger (parameterized multi-row `INSERT` on Postgres; size-bounded <85 KB chunks with JSON literal capping on Redshift).
-- **Step B:** Query `*_current LEFT JOIN gtm.crm_sync_state` for rows whose latest `event_id` does not yet have `status = 'synced'` for `target_crm = 'attio'`, upsert to Attio, capture `crm_record_id`, and upsert `synced` / `failed` + `attempts` + `last_error` into `gtm.crm_sync_state`.
+- **Step A:** Batch-write enrichment events or score snapshots to the warehouse ledger (parameterized multi-row `INSERT` on Postgres; size-bounded <85 KB chunks with JSON literal capping on Redshift). Parallel Task Groups flush to the ledger individually as each group finishes so a partial timeout never discards paid results from other groups.
+- **Step B:** When `ATTIO_API_KEY` is configured in production, query `*_current LEFT JOIN gtm.crm_sync_state` for rows whose latest `event_id` is unsynced (excluding `no_data` people, permanently dead-lettered 4xx errors, and rows that have hit the 5-attempt cap), upsert to Attio, capture `crm_record_id`, and upsert `synced` / `failed` / `failed_permanent` + `attempts` + `last_error` into `gtm.crm_sync_state`. When `ATTIO_API_KEY` is unset (warehouse-only mode), Step B short-circuits cleanly without querying or replaying.
 
 If Attio returns 429/5xx or times out on Stage 1, 2, or 3, the warehouse ledger still retains the enrichment/score and the next run replays only the failed Attio records at **$0.00 Parallel spend** (even when the enrichment cohort is empty or scores are unchanged).
 
@@ -99,7 +101,7 @@ Attio projection is optional (skipped when `ATTIO_API_KEY` is unset or `ENVIRONM
 - **Companies (custom attributes to create in Attio):**
   - Enrichment: `canonical_domain` (text), `employee_count` (number), `employee_range` (text), `industry` (text), `category` (text), `founded` (number), `funding_stage` (text), `total_funding` (text), `hq_city` (text), `hq_country` (text)
   - Scoring: `fit_score` (number), `fit_grade` (text), `engagement_score` (number), `engagement_grade` (text), `priority_score` (number), `priority_grade` (text)
-- **People (standard):** `email_addresses`, `job_title`, `linkedin`
+- **People (standard):** `email_addresses`, `name`, `job_title`, `linkedin`
 - **People (custom attributes to create in Attio):** `department` (text), `seniority` (text), `city` (text), `country` (text), `tenure_months` (number), `employment_type` (text)
 
 ## Configuration & testing
@@ -108,10 +110,16 @@ Attio projection is optional (skipped when `ATTIO_API_KEY` is unset or `ENVIRONM
 - Fit and engagement weights: [`src/config/scoring.ts`](src/config/scoring.ts)
 - Environment variables: [`.env.example`](.env.example)
 
-Run typechecks and unit tests (also runs Postgres integration tests automatically when `DATABASE_URL` is set):
+Run typechecks and unit tests (never touches `DATABASE_URL`):
 
 ```bash
 bun run check
+```
+
+To also run the live PostgreSQL integration tests against a **disposable** database (drops and recreates the `gtm` and `analytics` schemas), pass `TEST_DATABASE_URL` explicitly:
+
+```bash
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/warehouse_enrichment_test bun run check
 ```
 
 ## Setup and deployment
