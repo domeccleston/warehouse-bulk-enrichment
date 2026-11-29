@@ -1,7 +1,7 @@
 {
   "name": "warehouse-bulk-enrichment",
   "version": "0.1.0",
-  "description": "Three-stage warehouse-first bulk enrichment & account scoring pipeline (Postgres or AWS Redshift Data API → Trigger.dev → Parallel AI → Append-Only Ledger → CRM + Slack spend alerts).",
+  "description": "Scheduled company enrichment, people enrichment, and account scoring backed by a Postgres or Redshift ledger.",
   "license": "MIT",
   "repository": {
     "type": "git",
