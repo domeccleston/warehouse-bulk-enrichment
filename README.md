@@ -84,6 +84,8 @@ REDSHIFT_DATABASE=analytics \
 bun run migrate
 ```
 
+*Using Snowflake, BigQuery, or ClickHouse?* Implement the 3-method [`WarehouseClient`](src/warehouse/types.ts) interface, add a `sql/<dialect>/` folder, and add a dialect branch in [`src/warehouse/sql.ts`](src/warehouse/sql.ts) and [`src/ledger/`](src/ledger/events.ts)—no changes needed in Parallel, scoring, Attio, or Trigger tasks.
+
 ### Run a manual sample locally
 
 With `ENVIRONMENT=development` (default), warehouse ledger and CRM writes are safely dry-run skipped:
