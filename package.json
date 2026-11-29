@@ -1,0 +1,26 @@
+{
+  "name": "warehouse-bulk-enrichment",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "check": "bun run typecheck && bun test",
+    "migrate": "bun scripts/migrate.ts",
+    "run:companies": "bun scripts/run-local.ts companies",
+    "run:people": "bun scripts/run-local.ts people",
+    "trigger:dev": "bunx trigger.dev@4.5.3 dev",
+    "trigger:deploy": "bunx trigger.dev@4.5.3 deploy"
+  },
+  "dependencies": {
+    "@aws-sdk/client-redshift-data": "^3.782.0",
+    "@trigger.dev/sdk": "4.5.3",
+    "pg": "^8.14.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.15",
+    "@types/pg": "^8.11.11",
+    "typescript": "^5.8.3"
+  }
+}
